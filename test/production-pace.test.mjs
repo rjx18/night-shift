@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { installProject } from '../lib/installer.mjs';
-import { waitForSlot, isControl, turnBudget, snapshot, policy, admit, admitStep, claim, settle, schedule, creditForecast, assignmentHint, claudeWindows, response, control, reserve, claudeFetcher, setting , monthEndFor, probeClaudeLimits, withLock, resolveStateDir, actualBurn, paceTargetRate, migrateToStep } from '../tools/production-pace.mjs';
+import { waitForSlot, isControl, turnBudget, snapshot, policy, admit, admitStep, claim, settle, schedule, creditForecast, assignmentHint, claudeWindows, response, control, reserve, claudeFetcher, setting , monthEndFor, probeClaudeLimits, withLock, resolveStateDir, actualBurn, paceTargetRate, migrateToStep, separateCost, weightedClaudeTokens } from '../tools/production-pace.mjs';
 
 test('only a missing Claude weekly timestamp uses Saturday at 00:00 UTC', () => {
   const sat = Date.parse('2026-12-19T08:00:00+08:00');
@@ -2626,7 +2626,7 @@ test('P13 outage: readings failing for 90 min keep pacing past 30 min and stop 5
     ['gemini', { id: auto.id, auto: true, tune: { 'reserve-5h': 5, 'reserve-7d': 2 } }, 95],
   ]) {
     const { rec } = p13BlindRecord(key, {
-      at: start, used5: 50, used7: 15, reset5: start + 2.5 * hour, cost5: 0.1, cost7: 0.01, extPerHr: 10, cfg,
+      at: start, used5: 58, used7: 15, reset5: start + 2.5 * hour, cost5: 0.1, cost7: 0.01, extPerHr: 12, cfg,
     });
     assert.ok(claim(rec, start + five, 'fail'));
     settle(key, rec, 'fail', start + five + 100, undefined, new Error('outage'), cfg);
@@ -2656,7 +2656,7 @@ test('P13 outage: readings failing for 90 min keep pacing past 30 min and stop 5
     assert.ok(startsAfter30 > 30, key + ': must keep pacing past 30 min through 90-min outage (' + startsAfter30 + ')');
     assert.ok(stopped, key + ': must stop when running estimate reaches 5 points from limit');
     assert.match(stopped.q.reason, /within 5 points of 5h limit/);
-    const realUsed = 50 + (rec.calls - baseCalls) * 0.1 + 10 * ((stopped.at - start) / hour);
+    const realUsed = 58 + (rec.calls - baseCalls) * 0.1 + 12 * ((stopped.at - start) / hour);
     assert.ok(realUsed <= top - 5 + 0.25, key + ': never passes 5-point buffer (' + realUsed + ' vs ' + top + ')');
     assert.ok(realUsed < top, key + ': never passes limit');
   }
@@ -2784,4 +2784,88 @@ test('P13 outage: starting with nothing saved keeps pacing conservatively on Cla
   assert.ok(claim(codex, start, 'cf1'));
   settle('codex', codex, 'cf1', start + 100, undefined, new Error('down'), auto);
   assert.equal(schedule(codex, auto, start + 1000).blocked, true);
+});
+
+// ---------------------------------------------------------------- P13: cost separation, gentle slowdown & 60 s cap
+test('P13: few-steps stretch with outside use does not raise step cost and separates outside burn rate', () => {
+  const start = sgt('2026-12-22T15:20:00');
+  const reset = start + 5 * hour;
+  const weekReset = start + 5 * 24 * hour;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const raw = u5 => ({ windows: [{ duration: 300, used: u5, reset }, { duration: 10080, used: 50, reset: weekReset }] });
+  const rec = { id: auto.id, calls: 100, paidCalls: 0, nextRead: 0, starts: [], counting: 'step' };
+  const probe = (t, calls, u5) => {
+    rec.calls = calls;
+    rec.nextRead = 0;
+    assert.ok(claim(rec, t, 'p' + t));
+    assert.ok(settle('claude', rec, 'p' + t, t + 100, raw(u5), undefined, cfg));
+    const e = rec.meter.windows[0].estimate;
+    e.perStep = true;
+  };
+  probe(start, 100, 10);
+  probe(start + five, 125, 11.5);
+  probe(start + 2 * five, 150, 13);
+  probe(start + 3 * five, 175, 14.5);
+  probe(start + 4 * five, 200, 16);
+  const cleanPrice = policy(rec.meter, start + 4 * five + 200, 200, 0, null, cfg).rates.find(r => r.label === '5h').cost;
+  assert.ok(Math.abs(cleanPrice - 0.06) < 0.01, String(cleanPrice));
+
+  for (let i = 1; i <= 5; i++) {
+    probe(start + (4 + i) * five, 200 + i * 4, 16 + i * 1.4);
+  }
+  const after = policy(rec.meter, start + 9 * five + 200, 220, 0, null, cfg).rates.find(r => r.label === '5h');
+  assert.ok(after.cost < 0.09, 'few-steps stretch must not inflate cost: ' + after.cost);
+  assert.ok(after.ctrl.extRate * hour > 10, 'outside burn must be separated: ' + (after.ctrl.extRate * hour));
+  const withPending = policy(rec.meter, start + 9 * five + 200, 233, 0, null, cfg).rates.find(r => r.label === '5h');
+  assert.ok(withPending.pending < 1.2, 'pending must stay realistic: ' + withPending.pending);
+});
+
+test('P13: gentle slowdown never plans below half of baseRate (left / horizon) until the last 5 points', () => {
+  const start = sgt('2026-12-22T14:40:00');
+  const reset = start + 5 * hour;
+  const w80 = { duration: 300, used: 80, highWater: 80, reset, since: start };
+  const trAhead = paceTargetRate(w80, reset - 75 * 60_000, 88, 100, undefined);
+  assert.equal(trAhead.finalGuard, false);
+  assert.ok(trAhead.desiredRate >= trAhead.baseRate * 0.5 - 1e-12);
+
+  const trFinal = paceTargetRate(w80, reset - 20 * 60_000, 96, 100, undefined);
+  assert.equal(trFinal.finalGuard, true);
+  assert.ok(trFinal.desiredRate <= trFinal.evenRate + 1e-12);
+});
+
+test('P13: default 60 s longest wait caps step gaps before last 5 points, heals stale high lastGap, and respects real limits', () => {
+  const start = sgt('2026-12-22T14:40:00');
+  const reset = start + 5 * hour;
+  const now = reset - 75 * 60_000;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const w5 = {
+    duration: 300, used: 80, highWater: 80, reset, since: start,
+    ticks: [{ at: now - 5 * 60_000, calls: 100, used: 79 }, { at: now, calls: 101, used: 80 }],
+    samples: [{ at: now - 15 * 60_000, calls: 90, used: 77 }, { at: now, calls: 101, used: 80 }],
+    estimate: { v: 2, cost: 0.5, through: 101, count: 1, spent: 1, priorCount: 12, priorSpent: 5.5, unbilled: 0, rawRef: 80, drop: null, flats: [], lastAt: now, perStep: true },
+    ctrl: { gap: 375_000, desiredRate: 1.87e-6, actualRate: 3.33e-6, burnUsed: 3, burnMs: 900_000, extRate: 0, at: now, lastGap: 750_000 },
+  };
+  const m = { key: 'claude', at: now, calls: 101, paidCalls: 0, windows: [w5, { duration: 10080, used: 54, highWater: 54, reset: start + 4 * 24 * hour, since: start - hour, ticks: [], samples: [] }] };
+  const rec = { id: auto.id, meter: m, calls: 114, paidCalls: 0, admittedAt: now - 10_000, modeAt: { included: now - 10_000 }, counting: 'step' };
+
+  const q = schedule(rec, cfg, now + 1000);
+  assert.ok(!q.blocked && q.gap <= 60_000, 'default max wait must cap at 60 s (got ' + q.gap + ')');
+
+  const q30 = schedule(rec, { ...cfg, tune: { 'reserve-5h': 0, 'max-delay': 30 } }, now + 1000);
+  assert.ok(q30.gap <= 30_000, String(q30.gap));
+
+  w5.used = w5.highWater = 100;
+  const qLim = schedule(rec, cfg, now + 1000);
+  assert.equal(qLim.blocked, true);
+  assert.equal(qLim.slot, reset);
+});
+
+test('P13: Claude JSONL token cross-check caps inflated step cost while allowing genuinely heavier steps', () => {
+  const wt = weightedClaudeTokens({ input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 200_000, output_tokens: 1500 });
+  assert.equal(wt, 1000 + 2500 + 20_000 + 7500);
+  const win = { ticks: [], samples: [] };
+  const capped = separateCost(win, 0.50, { baseTokens: 30_000, baseCost: 0.06, recentTokens: 31_000 });
+  assert.ok(capped.cost <= 0.10, 'token cross-check prevents outside inflation: ' + capped.cost);
+  const heavier = separateCost(win, 0.20, { baseTokens: 30_000, baseCost: 0.06, recentTokens: 75_000 });
+  assert.ok(Math.abs(heavier.cost - 0.20) < 1e-9, 'heavier steps allowed up to token scale: ' + heavier.cost);
 });

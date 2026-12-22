@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Project-local multi-provider quota pacing (Night Shift).
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { writeSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { writeSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
@@ -68,9 +68,12 @@ const burnSignalPts = 0.85;       // P13: expected points over 15m lookback (>=3
 const paceGain = 0.55;            // P13: smooth feedback gain per 5-min reading (stable even with 2 computers)
 const paceScaleMax = 20;          // P13: upper clamp on feedback scale (e.g. heavy second-computer load)
 const lastPointsGuard = 5;        // P13: in the last 5 points, never spend faster than the even pace
+const defaultStepMaxGapMs = 60_000; // P13: default longest wait between steps (60 s) before the last 5 points
+const minHighStepCount = 10;      // P13: minimum local steps in a probe interval before raising our step price
+const minHighStepRatePerMin = 2.0; // P13: minimum local step rate (steps/min) before raising our step price
 const burstWindowMs = 2000;       // P13: coalesce parallel PreToolUse calls from one session into one step
 const defaultCallsPerStep = 1.5;  // P13: measured calls/step when migrating saved per-call prices
-const stepHistoryCap = 10;        // P13: keep >=15-20 min of meter samples even with extra probes
+const stepHistoryCap = 60;        // P13: keep up to 5 h of meter samples for own-cost vs outside-use separation
 const batchSessionTtlMs = 24 * 60 * 60_000; // P13: remember sessions that fire PostToolBatch
 let workerTag = '';
 let hookMeta = { event: '', toolUseId: '', toolIds: [], batchSize: 1 };
@@ -458,6 +461,7 @@ function normalizeEstimate(est, points, calls, rawUsed, safeHeadroom = Infinity,
     if (window) norm.carried = est.carried ?? (stale ? 'none' : 'legacy');
     if (est.bounded) norm.bounded = true;
     if (est.perStep) norm.perStep = true;
+    if (est.tokenBase) norm.tokenBase = est.tokenBase;
     return norm;
   }
   const validPts = (points ?? []).filter(p => p.calls <= calls);
@@ -534,13 +538,18 @@ function windowSeed(prior, calls, rawUsed, startAt = null, codexIncAt = null) {
   const est = prior?.estimate || prior?.samples?.length
     ? normalizeEstimate(prior.estimate, prior.samples, calls, prior.used ?? rawUsed, Infinity, true) : null;
   const span = prior ? recentCost(prior.ticks, est?.through ?? calls, startAt, codexIncAt) : null;
+  const sep = prior?.estimate?.perStep ? separateCost(prior, est?.cost ?? 0) : null;
   const pooled = est && est.count >= spanStarts && est.spent > 0 ? { cost: est.spent / est.count, starts: est.count } : null;
-  const take = span ? { cost: span.cost, starts: span.starts, from: 'span' } : pooled ? { ...pooled, from: 'pooled' } : null;
+  const take = sep && sep.cost > 0 && (sep.busyCount > 0 || Number.isFinite(sep.minBound))
+    ? { cost: sep.cost, starts: Math.max(spanStarts, est?.count ?? 0), from: 'separated' }
+    : span ? { cost: span.cost, starts: span.starts, from: 'span' }
+    : pooled ? { ...pooled, from: 'pooled' } : null;
   const priorCount = take ? Math.min(priorCap, take.starts) : 0;
   return {
     v: 2, cost: take?.cost ?? 0, through: calls, count: 0, spent: 0, priorCount, priorSpent: priorCount * (take?.cost ?? 0),
     unbilled: 0, rawRef: rawUsed, drop: null, flats: [], migrated: false, carried: take?.from ?? 'none',
     ...(prior?.estimate?.perStep && { perStep: true }),
+    ...(prior?.estimate?.tokenBase && { tokenBase: prior.estimate.tokenBase }),
   };
 }
 
@@ -560,10 +569,11 @@ function renewed(prior, w, prevAt, now) {
 // balance keeps falling as a worker's model turn runs between its tool starts, and that billed work is theirs.
 function trend(previous, seed, now, calls, rawUsed, allIn = false, allowLate = true) {
   const valid = (previous ?? []).filter(p => p.at < now && p.calls <= calls);
-  const points = valid.filter(p => p.at >= now - historyMs);
+  const keepMs = seed.perStep ? 5 * 60 * 60_000 : historyMs;
+  const points = valid.filter(p => p.at >= now - keepMs);
   if (!points.length && valid.length) points.push(valid.at(-1));
   const last = { at: now, calls, used: rawUsed };
-  const series = [...points.slice(-stepHistoryCap), last];
+  const series = [...points.slice(-(seed.perStep ? stepHistoryCap - 1 : 10)), last];
 
   const isNewProbe = seed.lastAt == null || now > seed.lastAt;
   let {
@@ -581,14 +591,32 @@ function trend(previous, seed, now, calls, rawUsed, allIn = false, allowLate = t
     flats = [];
     const newCalls = Math.max(0, calls - through);
     if (newCalls > 0) {
-      count += newCalls;
-      spent += delta;
+      const dtMin = Math.max(1, (now - (seed.lastAt ?? now - refreshMs)) / 60_000);
+      const rateMin = newCalls / dtMin;
+      const rawRatio = delta / newCalls;
+      const fewSteps = !!seed.perStep && (newCalls < minHighStepCount || rateMin < minHighStepRatePerMin);
+      if (fewSteps && cost > 0 && rawRatio > cost) {
+        // P13: a stretch with few local steps must not raise our step price; attribute the excess to outside use.
+        const ownDelta = Math.min(delta, newCalls * cost);
+        count += newCalls;
+        spent += ownDelta;
+      } else if (seed.perStep && cost > 0 && newCalls >= 8 && (delta + 1) / newCalls < cost) {
+        // Provably below current cost even after +1 pt rounding: drop stale high prior so a high price heals rapidly.
+        const fresh = Math.max(delta / newCalls, ((delta + 0.5) / newCalls) * 0.85);
+        priorCount = Math.min(priorCount, 4);
+        priorSpent = priorCount * fresh;
+        count = newCalls;
+        spent = delta;
+      } else {
+        count += newCalls;
+        spent += delta;
+      }
       through = calls;
       unbilled = 0;
       migrated = false;
     } else if (unbilled > 0 && allowLate) {
       // Late spend after recently settled flat starts: add spend without duplicating count.
-      spent += delta;
+      if (!seed.perStep || !(cost > 0)) spent += delta;
       unbilled = 0;
       migrated = false;
     } else if (allIn && count + priorCount > 0) {
@@ -647,6 +675,7 @@ function trend(previous, seed, now, calls, rawUsed, allIn = false, allowLate = t
   if (carried !== undefined) estimate.carried = carried;
   if (seed.bounded) estimate.bounded = true;
   if (seed.perStep) estimate.perStep = true;
+  if (seed.tokenBase) estimate.tokenBase = seed.tokenBase;
   return { samples: series, estimate };
 }
 
@@ -963,24 +992,193 @@ export function paceTargetRate(win, now, estUsed, top, aim) {
   const tau = Math.max(catchupMs, span * 0.06);
   const T = Math.min(tau, horizon);
   let desiredRate = baseRate;
+  const finalGuard = left <= lastPointsGuard;
   if (slack > 0) {
     // Blend gently across 0..1 pt so there is no step jump at slack = 1; cap at 2.5x evenRate for smoothness.
     const weight = Math.min(1, slack);
     const catchup = Math.min(evenRate * 2.5, (Math.min(top, target + evenRate * T) - estUsed) / T);
     desiredRate = baseRate + weight * Math.max(0, catchup - baseRate);
   } else if (slack < 0) {
-    // Smooth exponential slowdown when ahead; floored at 18% of baseRate so agents never stall dead.
+    // Smooth exponential slowdown when ahead; never plan below half of baseRate (left / horizon) until the last 5 points.
     const smooth = evenRate * Math.exp(slack / Math.max(1e-9, evenRate * tau));
-    desiredRate = Math.min(baseRate, Math.max(baseRate * 0.18, smooth));
+    const floor = finalGuard ? baseRate * 0.18 : baseRate * 0.5;
+    desiredRate = Math.min(baseRate, Math.max(floor, smooth));
   }
-  const finalGuard = left <= lastPointsGuard;
   if (finalGuard) desiredRate = Math.min(desiredRate, evenRate, baseRate);
   return { target, slack, evenRate, baseRate, desiredRate, left, tau, finalGuard };
 }
 
+// P13: weighted token score from a single Claude assistant usage object (numeric only; never reads prompts/content).
+export function weightedClaudeTokens(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  const inp = Number(usage.input_tokens) || 0;
+  const cc = Number(usage.cache_creation_input_tokens) || 0;
+  const cr = Number(usage.cache_read_input_tokens) || 0;
+  const out = Number(usage.output_tokens) || 0;
+  const total = inp + 1.25 * cc + 0.1 * cr + 5 * out;
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+// P13: fast tail-only cross-check of recent local Claude JSONL logs (called only during 5-min probes, never in hooks).
+// Returns only the numeric median weighted tokens per step; returns null safely if logs are absent or unreadable.
+function localClaudeTokens(projectsDir = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects'), now = Date.now()) {
+  try {
+    const candidates = [];
+    for (const sub of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!sub.isDirectory()) continue;
+      const pdir = join(projectsDir, sub.name);
+      for (const f of readdirSync(pdir)) {
+        if (!f.endsWith('.jsonl')) continue;
+        const full = join(pdir, f);
+        try {
+          const st = statSync(full);
+          if (now - st.mtimeMs <= 30 * 60_000 && st.size > 0) candidates.push({ full, mtime: st.mtimeMs, size: st.size });
+        } catch { /* ignore disappearing file */ }
+      }
+    }
+    candidates.sort((a, b) => b.mtime - a.mtime);
+    const scores = [];
+    const maxTail = 131_072;
+    for (const c of candidates.slice(0, 6)) {
+      let fd;
+      try {
+        fd = openSync(c.full, 'r');
+        const len = Math.min(c.size, maxTail);
+        const buf = Buffer.allocUnsafe(len);
+        const n = readSync(fd, buf, 0, len, c.size - len);
+        const text = buf.subarray(0, n).toString('utf8');
+        const lines = text.split('\n');
+        for (let i = c.size > maxTail ? 1 : 0; i < lines.length; i++) {
+          if (!lines[i] || !lines[i].includes('"usage"')) continue;
+          try {
+            const obj = JSON.parse(lines[i]);
+            if (obj?.message?.role === 'assistant' && obj.message.usage) {
+              const wt = weightedClaudeTokens(obj.message.usage);
+              if (wt > 0) scores.push(wt);
+            }
+          } catch { /* skip partial tail line */ }
+        }
+      } catch { /* ignore unreadable file */ } finally {
+        if (fd != null) try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+    if (scores.length < 5) return null;
+    scores.sort((a, b) => a - b);
+    return { medianTokens: Math.round(scores[Math.floor(scores.length / 2)]), samples: scores.length };
+  } catch {
+    return null;
+  }
+}
+
+// P13: separate our own step cost from outside use (e.g., another computer sharing the account).
+// Uses high-step stretches (where our own steps dominate), joint two-parameter regression
+// (use = steps * price + time * outside_rate), provable upper bounds (since outside_rate >= 0),
+// and an optional local token cross-check. Everything above our own step share is outside use.
+export function separateCost(win, baseCost = 0, tokenCheck = null) {
+  const rawPts = [...(win?.ticks ?? []), ...(win?.samples ?? [])]
+    .filter(p => p && Number.isFinite(p.at) && Number.isFinite(p.calls) && Number.isFinite(p.used))
+    .sort((a, b) => a.at - b.at || a.calls - b.calls);
+  const pts = [];
+  for (const p of rawPts) {
+    const prev = pts.at(-1);
+    if (prev && Math.abs(p.at - prev.at) < 1000) {
+      if (p.calls >= prev.calls && p.used >= prev.used) pts[pts.length - 1] = p;
+    } else if (!prev || (p.calls >= prev.calls && p.used >= prev.used - 0.5)) {
+      pts.push(p);
+    }
+  }
+
+  // 1. Collect high-step spans (own steps dominate) and all-rate upper bounds (since outside_rate >= 0).
+  const busy = [];
+  let minBound = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      const dt = pts[j].at - pts[i].at;
+      if (dt < 4.5 * 60_000) continue;
+      if (dt > 40 * 60_000) break;
+      const dn = pts[j].calls - pts[i].calls;
+      if (dn < 10) continue;
+      const du = Math.max(0, pts[j].used - pts[i].used);
+      if (dt >= 14 * 60_000) {
+        const bound = du >= 3 && dn >= 20 ? (du + 0.5) / dn : (du + 1) / dn;
+        if (bound < minBound) minBound = bound;
+      }
+      const rateMin = dn / (dt / 60_000);
+      if (dn >= 20 && du >= 2 && rateMin >= minHighStepRatePerMin) {
+        busy.push(du / dn);
+      }
+    }
+  }
+
+  // 2. Joint two-parameter fit: (du / dt) = price * (dn / dt) + outside_rate over recent consecutive intervals.
+  let fitCost = null;
+  const lastAt = pts.at(-1)?.at ?? 0;
+  const ivs = [];
+  let anchor = null;
+  for (const p of pts) {
+    if (p.at < lastAt - 90 * 60_000) continue;
+    if (!anchor) { anchor = p; continue; }
+    const dt = p.at - anchor.at;
+    if (dt < 4 * 60_000) continue;
+    const dn = Math.max(0, p.calls - anchor.calls);
+    const du = Math.max(0, p.used - anchor.used);
+    ivs.push({ dt, dn, du, x: dn / dt, y: du / dt });
+    anchor = p;
+  }
+  if (ivs.length >= 4) {
+    let wSum = 0, xSum = 0, ySum = 0;
+    for (const v of ivs) { wSum += v.dt; xSum += v.dt * v.x; ySum += v.dt * v.y; }
+    const mx = xSum / wSum, my = ySum / wSum;
+    let sxx = 0, sxy = 0, maxX = 0;
+    for (const v of ivs) {
+      const dx = v.x - mx;
+      sxx += v.dt * dx * dx;
+      sxy += v.dt * dx * (v.y - my);
+      if (v.x > maxX) maxX = v.x;
+    }
+    const stdPerMin = Math.sqrt(sxx / wSum) * 60_000;
+    if (stdPerMin >= 0.8 && maxX * 60_000 >= minHighStepRatePerMin && sxx > 0) {
+      const cHat = sxy / sxx;
+      const eHat = my - cHat * mx;
+      if (cHat > 0 && eHat >= -1e-9 && (!Number.isFinite(minBound) || cHat <= minBound)) {
+        fitCost = cHat;
+      }
+    }
+  }
+
+  // 3. Combine cleanly: busy stretches anchor own cost, upper bound always heals high priors, token check guards drift.
+  let cost = baseCost > 0 ? baseCost : 0;
+  if (busy.length >= 2) {
+    busy.sort((a, b) => a - b);
+    const busyCost = busy[Math.floor(busy.length * 0.25)];
+    cost = fitCost != null && fitCost >= 0.5 * busyCost && fitCost <= busyCost
+      ? 0.5 * busyCost + 0.5 * fitCost : busyCost;
+  } else if (busy.length === 1) {
+    if (cost === 0 || busy[0] < cost || (baseCost > 0 && busy[0] > baseCost * 1.25)) {
+      cost = busy[0];
+    }
+  }
+  if (Number.isFinite(minBound) && (cost === 0 || cost > minBound)) {
+    cost = minBound;
+  }
+  const tc = tokenCheck ?? (win?.estimate?.tokenBase && win?.tokenRecent
+    ? { baseTokens: win.estimate.tokenBase.tokens, baseCost: win.estimate.tokenBase.cost, recentTokens: win.tokenRecent }
+    : null);
+  if (tc && tc.baseTokens > 0 && tc.baseCost > 0 && tc.recentTokens > 0) {
+    const tokenCap = tc.baseCost * Math.min(3.0, Math.max(0.4, tc.recentTokens / tc.baseTokens)) * 1.5;
+    if (cost > tokenCap) cost = tokenCap;
+  }
+
+  // 4. Everything above our own step share in the recent 15-25 min burn is outside use.
+  const burn = actualBurn(win?.samples?.length >= 2 ? win.samples : pts);
+  const extRate = burn && cost > 0 ? Math.max(0, (burn.used - burn.calls * cost) / burn.dt)
+    : (burn && burn.calls === 0 ? burn.rate : 0);
+  return { cost, extRate, busyCount: busy.length, minBound, fitCost };
+}
+
 // P13: relearn the cost per step when switching from per-call to per-step counting.
-// Starts from the saved per-call price times the measured calls/step (default 1.5), as a bounded prior
-// so the provider meter quickly corrects it to the true cost per step.
+// Starts from the separated own-call price times the measured calls/step (default 1.5), as a bounded prior
+// so an outside-use spike on slow calls never poisons the migrated step price.
 export function migrateToStep(record, ratio = defaultCallsPerStep) {
   if (!record || record.counting === 'step') return false;
   record.counting = 'step';
@@ -994,7 +1192,10 @@ export function migrateToStep(record, ratio = defaultCallsPerStep) {
       ? normalizeEstimate(w.estimate, w.samples, included, w.used, Infinity, true) : null;
     const recent = recentCost(w.ticks, norm?.through ?? included, startClock(meter.key, record),
       meter.key === 'codex' ? meter.incStartAt ?? null : null);
-    const oldCost = recent ? recent.cost : (norm?.cost ?? 0);
+    const sep = separateCost(w, norm?.cost ?? 0);
+    const oldCost = sep.busyCount > 0 || Number.isFinite(sep.minBound)
+      ? Math.min(sep.cost, recent ? recent.cost : Infinity)
+      : (recent ? recent.cost : (norm?.cost ?? 0));
     const stepCost = oldCost * ratio;
     const totalPrev = (norm?.priorCount ?? 0) + (norm?.count ?? 0);
     const priorCount = stepCost > 0 ? Math.min(priorCap, Math.max(4, totalPrev)) : 0;
@@ -1014,20 +1215,32 @@ export function migrateToStep(record, ratio = defaultCallsPerStep) {
       carried: 'step-migrated',
       perStep: true,
     };
-    // Reset tick span to the latest reading so old per-call spans never dilute new per-step spans.
+    // Reset ticks and samples to the latest reading so old per-call ratios never mix with new per-step counts.
     w.ticks = [{ at: meter.at, calls: included, used: w.used }];
+    w.samples = [{ at: meter.at, calls: included, used: w.used }];
   }
   return true;
 }
 
+// P13: effective max wait between steps for a window before the last 5 points (60 s default on 5h step mode,
+// unless overridden by explicit max-delay or a higher min-delay; never caps real limits or final 5 points).
+function stepCapMs(win, finalGuard, config, stepMode = false) {
+  const explicit = config?.tune?.['max-delay'] ? config.tune['max-delay'] * 1000 : null;
+  const fallbackCap = (stepMode || win?.estimate?.perStep) && win?.duration === 300 && !finalGuard ? defaultStepMaxGapMs : null;
+  const cap = explicit ?? fallbackCap;
+  return cap != null ? Math.max(cap, floorMs(config)) : Infinity;
+}
+
 // P13: update each window's closed-loop pace controller on a fresh complete meter reading.
 // Compares usage really burned over the last 15-20 min on the provider meter against desiredRate
-// and adjusts the wait directly (avoiding double-counting when external usage also shifts `cost`).
-function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = false) {
+// and adjusts the wait directly, keeping our own step cost separated from outside use and preventing windup.
+function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = false, tokenInfo = null) {
   const now = meter.at;
   const goal = config?.tune?.target;
   for (const w of meter.windows ?? []) {
     const prior = prevMeter?.windows?.find(v => v.duration === w.duration && v.since === w.since);
+    if (tokenInfo?.medianTokens > 0) w.tokenRecent = tokenInfo.medianTokens;
+    else if (prior?.tokenRecent) w.tokenRecent = prior.tokenRecent;
     const weekly = w.duration === 10080;
     const aim = weekly && goal > now ? Math.min(goal, w.reset) : undefined;
     const top = ceilingFor(w.duration, config);
@@ -1036,11 +1249,17 @@ function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = 
       : null;
     const recent = recentCost(w.ticks, norm?.through ?? calls, startAt,
       meter.key === 'codex' ? meter.incStartAt ?? null : null);
-    const cost = recent ? recent.cost : (norm?.cost ?? 0);
+    const rawCost = recent ? recent.cost : (norm?.cost ?? 0);
+    const isStep = stepMode || !!w.estimate?.perStep;
+    const sep = isStep ? separateCost(w, norm?.cost ?? rawCost) : null;
+    const cost = sep && sep.cost > 0 ? sep.cost : rawCost;
+    if (isStep && w.estimate && sep?.busyCount >= 2 && w.tokenRecent > 0 && !w.estimate.tokenBase && cost > 0) {
+      w.estimate.tokenBase = { tokens: w.tokenRecent, cost };
+    }
     const unposted = Math.max(0, calls - (norm?.through ?? calls));
     const pending = cost * unposted;
     const burn = actualBurn(w.samples);
-    const extRate = burn ? Math.max(0, burn.rate - (burn.calls * cost) / burn.dt) : (prior?.ctrl?.extRate ?? 0);
+    const extRate = sep ? sep.extRate : (burn ? Math.max(0, burn.rate - (burn.calls * cost) / burn.dt) : (prior?.ctrl?.extRate ?? 0));
     const estUsed = (w.highWater ?? w.used) + pending;
     const tr = paceTargetRate(w, now, estUsed, top, aim);
     if (!tr || !(cost > 0)) continue;
@@ -1051,8 +1270,9 @@ function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = 
     const fastEnough = tr.desiredRate * lookbackMs >= burnSignalPts || (stepMode && tr.evenRate * lookbackMs >= burnSignalPts);
     if (!prior?.ctrl && (!fastEnough || (!burn && !stepMode))) continue;
 
-    const openGap = Math.ceil(cost / tr.desiredRate);
-    let gap = prior?.ctrl?.gap ?? openGap;
+    const effCap = stepCapMs(w, tr.finalGuard, config, stepMode);
+    const openGap = Math.min(effCap, Math.ceil(cost / tr.desiredRate));
+    let gap = prior?.ctrl?.gap != null ? Math.min(effCap, prior.ctrl.gap) : openGap;
     let lastUpdated = prior?.ctrl?.at ?? 0;
     let actualRate = prior?.ctrl?.actualRate ?? null;
     let burnUsed = prior?.ctrl?.burnUsed ?? null;
@@ -1064,13 +1284,15 @@ function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = 
       burnMs = burn.dt;
       const err = (actualRate - tr.desiredRate) / tr.desiredRate;
       const stepFactor = Math.min(1.5, Math.max(0.25, (lastUpdated ? now - lastUpdated : refreshMs) / refreshMs));
+      // openGap is already bounded by effCap (60 s in 5h step mode), so braking from a low gap stays responsive without windup.
       const ref = Math.max(gap, openGap, 2000);
       const rawDelta = paceGain * err * ref * stepFactor;
       const delta = Math.max(-0.35 * ref, Math.min(0.40 * ref, rawDelta));
-      gap = Math.max(0, Math.min(openGap * paceScaleMax, Math.round(gap + delta)));
+      const upper = Number.isFinite(effCap) ? effCap : openGap * paceScaleMax;
+      gap = Math.max(0, Math.min(upper, Math.round(gap + delta)));
       lastUpdated = now;
     } else if (!burn) {
-      // Before 15 min of meter history exist, track openGap directly so early drift is corrected immediately.
+      // Before 15 min of meter history exist, track openGap directly (capped at effCap) so early drift is smooth.
       gap = openGap;
     }
 
@@ -1081,8 +1303,9 @@ function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = 
       burnUsed,
       burnMs,
       extRate,
+      ownCost: cost,
       at: lastUpdated || now,
-      ...(Number.isFinite(prior?.ctrl?.lastGap) && { lastGap: prior.ctrl.lastGap }),
+      ...(Number.isFinite(prior?.ctrl?.lastGap) && { lastGap: Math.min(effCap, prior.ctrl.lastGap) }),
     };
   }
 }
@@ -1090,14 +1313,15 @@ function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = 
 // Uncapped spacing = average charge per admitted start / sustainable charge per ms.
 // A known reserve is a hold until reset, not a finite rate with a tiny refill.
 function spacing(label, points, estimate, calls, remaining, horizon, until, now, win = null, given = null, startAt = null,
-  { top, aim, tag = '', codexIncAt = null } = {}) {
+  { top, aim, tag = '', codexIncAt = null, config = null } = {}) {
   const norm = estimate || points?.length
     ? normalizeEstimate(estimate, points, calls, points?.at(-1)?.used ?? 0, remaining, !!win)
     : { v: 2, cost: 0, through: calls, count: 0, spent: 0, priorCount: 0, priorSpent: 0, migrated: false };
   const totalCount = norm.priorCount + norm.count;
   const totalSpent = norm.priorSpent + norm.spent;
   const recent = win ? recentCost(win.ticks, norm.through, startAt, codexIncAt) : given;
-  const cost = recent ? recent.cost : norm.cost;
+  const sep = win?.estimate?.perStep ? separateCost(win, norm.cost) : null;
+  const cost = sep && sep.cost > 0 ? sep.cost : (recent ? recent.cost : norm.cost);
   const count = norm.count;
   const spent = norm.spent;
   const unposted = Math.max(0, calls - norm.through);
@@ -1111,7 +1335,8 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
   let warm = false;
   let ctrl = null;
   if (win) {
-    const extSince = win.ctrl?.extRate ? Math.min(5, win.ctrl.extRate * Math.max(0, now - (norm.lastAt ?? now))) : 0;
+    const extRate = sep?.extRate ?? win.ctrl?.extRate ?? 0;
+    const extSince = extRate ? Math.min(5, extRate * Math.max(0, now - (norm.lastAt ?? now))) : 0;
     const estUsed = (win.highWater ?? win.used) + pending + extSince;
     const tr = paceTargetRate(win, now, estUsed, top ?? ceilings[win.duration], aim);
     if (tr) {
@@ -1123,11 +1348,12 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
       const target = (top ?? ceilings[win.duration]) * share;
       pace = { target, slack: target - (win.highWater ?? win.used) - pending, estUsed };
     }
+    const effCap = stepCapMs(win, !!tr?.finalGuard, config, !!win.estimate?.perStep);
     if (!hold && cost > 0 && win.ctrl && tr && tr.desiredRate > 0) {
-      const openGap = cost / tr.desiredRate;
-      const ctrlGap = Number.isFinite(win.ctrl.gap) ? win.ctrl.gap : openGap;
+      const openGap = Math.min(effCap, cost / tr.desiredRate);
+      const ctrlGap = Number.isFinite(win.ctrl.gap) ? Math.min(effCap, win.ctrl.gap) : openGap;
       const refRate = win.ctrl.desiredRate > 0 ? win.ctrl.desiredRate : tr.desiredRate;
-      // Between 5-min probes, adjust smoothly if live estimated usage shifted desiredRate.
+      // Between 5-min probes, adjust smoothly if live estimated usage shifted desiredRate (still bounded by effCap).
       const rateRatio = Math.max(0.5, Math.min(2.0, refRate / tr.desiredRate));
       let targetGap = ctrlGap > 0
         ? Math.max(0, Math.round(ctrlGap * rateRatio))
@@ -1136,11 +1362,13 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
       if (tr.finalGuard && tr.slack < 0) {
         targetGap = Math.max(targetGap, Math.round(openGap * 0.5));
       }
+      targetGap = Math.min(effCap, targetGap);
       if (Number.isFinite(win.ctrl.lastGap)) {
-        // P13 B: move the wait smoothly a little at each step, never jumping abruptly.
-        const maxDelta = Math.max(350, Math.round(0.12 * Math.max(win.ctrl.lastGap, targetGap)));
-        const delta = Math.max(-maxDelta, Math.min(maxDelta, targetGap - win.ctrl.lastGap));
-        gap = Math.max(0, Math.round(win.ctrl.lastGap + delta));
+        // P13 B: move the wait smoothly a little at each step; clamp stale high lastGap to effCap immediately.
+        const prevGap = Math.min(effCap, win.ctrl.lastGap);
+        const maxDelta = Math.max(350, Math.round(0.12 * Math.max(prevGap, targetGap)));
+        const delta = Math.max(-maxDelta, Math.min(maxDelta, targetGap - prevGap));
+        gap = Math.max(0, Math.min(effCap, Math.round(prevGap + delta)));
       } else {
         gap = targetGap;
       }
@@ -1150,11 +1378,14 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
         actualRate: win.ctrl.actualRate,
         burnUsed: win.ctrl.burnUsed,
         burnMs: win.ctrl.burnMs,
-        extRate: win.ctrl.extRate ?? 0,
+        extRate,
         openGap: Math.ceil(openGap),
         targetGap,
         finalGuard: tr.finalGuard,
+        defaultCap: Number.isFinite(effCap) && !config?.tune?.['max-delay'] ? effCap : null,
       };
+    } else if (!hold && win.estimate?.perStep && win.duration === 300 && !tr?.finalGuard) {
+      gap = Math.min(effCap, gap);
     } else if (!hold && !recent && cost > 0 && pace.slack >= 1) {
       // Too few ticks to price a start, yet clearly behind pace: a bounded shared warm-up. At the pooled price
       // one settle period spends at most half the slack, and never faster than the anti-burst floor.
@@ -1166,11 +1397,12 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
     }
   }
   // A changed setting or updated closed-loop wait changes the basis so obsolete debt never stalls an adjustment.
-  const basis = (norm.migrated ? 'migrated' : recent ? 'span:' + +recent.rise.toFixed(2) + '/' + recent.starts
+  const basis = (norm.migrated ? 'migrated' : (recent && !sep) ? 'span:' + +recent.rise.toFixed(2) + '/' + recent.starts
     : totalCount + ':' + totalSpent.toFixed(6)) + tag + (ctrl ? ' ctrl:' + Math.round(ctrl.gap / 250) + ':' + Math.round(gap / 250) : '');
   return {
     label, gap, cost, count, spent, totalCount, totalSpent,
-    unposted, pending, available, hold, until, basis, migrated: !!norm.migrated, recent, pace, warm, ctrl, capped: false,
+    unposted, pending, available, hold, until, basis, migrated: !!norm.migrated, recent: sep ? null : recent,
+    pace, warm, ctrl, capped: false,
     since: win?.since, carried: norm.carried,
   };
 }
@@ -1213,7 +1445,7 @@ export function policy(meter, now, calls = meter?.calls ?? 0, paidCalls = meter?
       // One point of headroom is kept back for rounded readings; a target aims at the ceiling itself.
       const rate = spacing(labels[w.duration], w.samples, w.estimate, calls,
         Math.max(0, margin(w, config) - (paced ? 0 : 1)), (aim ?? w.reset) - now, w.reset, now, w, null, startAt,
-        { top: ceilingFor(w.duration, config), aim, tag, codexIncAt: incStartAt });
+        { top: ceilingFor(w.duration, config), aim, tag, codexIncAt: incStartAt, config });
       if (paced) {
         rate.aim = aim;
         if (rate.hold) warnOnly = true;
@@ -1752,7 +1984,7 @@ function bootstrapWindows(raw, old, next, now) {
   }) && missing;
 }
 
-export function settle(key, record, token, now, raw, error, config) {
+export function settle(key, record, token, now, raw, error, config, tokenInfo = null) {
   const lease = record.probe;
   if (lease?.token !== token) return false;
   delete record.probe;
@@ -1764,7 +1996,7 @@ export function settle(key, record, token, now, raw, error, config) {
   }
   if (next) next.bootstrap = bootstrapWindows(raw, record.meter, next, now);
   if (next && (next.bootstrap || next.windows.length === 2) && next.windows.every(w => usable(w, now))) {
-    if (!next.bootstrap) paceUpdate(next, record.meter, lease.counts[0], config, startClock(key, record), record.counting === 'step');
+    if (!next.bootstrap) paceUpdate(next, record.meter, lease.counts[0], config, startClock(key, record), record.counting === 'step', tokenInfo);
     record.meter = next;
     record.nextRead = now + refreshMs;
     delete record.failures;
@@ -1826,9 +2058,10 @@ async function refresh(key, config) {
     clearTimeout(timer);
     if (cancel) clearInterval(cancel);
   }
+  const tokenInfo = key === 'claude' && raw ? localClaudeTokens() : null;
   await locked(key, record => {
     const now = Date.now();
-    if (!settle(key, record, token, now, raw, error, localPolicy(key, config))) return;
+    if (!settle(key, record, token, now, raw, error, localPolicy(key, config), tokenInfo)) return;
     // A planning report may discover a slower rate before the next hook.
     // Preserve that debt even if a second sample is flat.
     if (active(config.id)) {
@@ -2107,7 +2340,8 @@ function report(key, record, config, minutes) {
       }
       const burnNote = r.ctrl?.actualRate != null
         ? '; recent burn ' + (r.ctrl.actualRate * 3_600_000).toFixed(1) + '%/h vs ' +
-          (r.ctrl.desiredRate * 3_600_000).toFixed(1) + '%/h needed'
+          (r.ctrl.desiredRate * 3_600_000).toFixed(1) + '%/h needed' +
+          (r.ctrl.extRate > 0.5 / 3_600_000 ? ' (outside ~' + (r.ctrl.extRate * 3_600_000).toFixed(1) + '%/h)' : '')
         : '';
       const shortNote = r.gap === 0 && r.pace.slack >= 1
         ? '; no wait, still ' + r.pace.slack.toFixed(1) + ' points behind: needs more agents working'
