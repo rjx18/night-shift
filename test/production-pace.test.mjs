@@ -2397,7 +2397,7 @@ test('P13: PostToolBatch counts and waits once per group and never blocks; PreTo
   assert.equal(response('claude', blocked, 'PostToolBatch'), '');
 });
 
-test('P13: Codex and Gemini (and unrestarted Claude) coalesce parallel PreToolUse calls per session into 1 step', () => {
+test('P13: Codex and Gemini (and Claude without PostToolBatch) coalesce parallel PreToolUse calls per session into 1 step', () => {
   for (const key of ['codex', 'gemini']) {
     const pool = traffic(key, 10_000);
     pool.calls = 10;
@@ -2410,6 +2410,108 @@ test('P13: Codex and Gemini (and unrestarted Claude) coalesce parallel PreToolUs
     const other = admitStep(pool, auto, t1 + 200, 'other', t1 + 60_000, { event: 'PreToolUse', tag: 'S2', provider: key });
     assert.equal(other.action, 'wait');
   }
+});
+
+test('P13: gate and grouped calls wait when a block clears inside hook budget and defer only when it does not', () => {
+  const now = t0 + 5_000;
+  const stop = now + 890_000;
+  const gatePool = traffic('claude', 10_000);
+  gatePool.calls = 10;
+  gatePool.batchSessions = { A: t0 };
+  gatePool.error = true;
+  gatePool.nextRead = now + 35_000;
+  const gateWait = admitStep(gatePool, auto, now, 'g1', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gateWait.action, 'wait');
+  assert.equal(gateWait.blocked, true);
+  assert.equal(gateWait.slot, now + 35_000);
+  assert.equal(gatePool.calls, 10);
+  assert.equal(gatePool.defer, undefined);
+
+  gatePool.nextRead = stop + 60_000;
+  const gateTooLong = admitStep(gatePool, auto, now, 'g2', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gateTooLong.action, 'defer');
+  assert.equal(gatePool.defer.reason, 'meter refresh failed');
+
+  gatePool.nextRead = now - 1000;
+  const gatePast = admitStep(gatePool, auto, now, 'g3', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gatePast.action, 'defer');
+
+  delete gatePool.error;
+  gatePool.meter.windows[0].used = 95;
+  gatePool.meter.windows[0].highWater = 95;
+  gatePool.meter.windows[0].reset = now + 60_000;
+  const gateShortHold = admitStep(gatePool, auto, now, 'g4a', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gateShortHold.action, 'wait');
+  gatePool.meter.windows[0].reset = now + 2 * hour;
+  const gateLimit = admitStep(gatePool, auto, now, 'g4', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gateLimit.action, 'defer');
+
+  const burstPool = traffic('claude', 10_000);
+  burstPool.calls = 10;
+  burstPool.bursts = { B: { token: 'leader', slot: now, started: true, startedAt: now - 100, size: 1 } };
+  burstPool.error = true;
+  burstPool.nextRead = now + 35_000;
+  const burstWait = admitStep(burstPool, auto, now, 'follower1', stop, { event: 'PreToolUse', tag: 'B', provider: 'claude' });
+  assert.equal(burstWait.action, 'wait');
+  assert.equal(burstWait.blocked, true);
+  assert.equal(burstWait.slot, now + 35_000);
+  assert.equal(burstPool.calls, 10);
+
+  burstPool.nextRead = stop + 60_000;
+  const burstDefer = admitStep(burstPool, auto, now, 'follower2', stop, { event: 'PreToolUse', tag: 'B', provider: 'claude' });
+  assert.equal(burstDefer.action, 'defer');
+});
+
+test('P13: PostToolBatch still counts the outgoing step when admit returns defer', () => {
+  const now = t0 + 20_000;
+  const stop = now + 890_000;
+
+  const atLimit = traffic('claude', 10_000);
+  atLimit.calls = 10;
+  atLimit.counting = 'step';
+  atLimit.batchSessions = { A: t0 };
+  atLimit.meter.windows[0].used = 95;
+  atLimit.meter.windows[0].highWater = 95;
+  atLimit.meter.windows[0].reset = now + 2 * hour;
+  const dLimit = admitStep(atLimit, auto, now, 'b_lim', stop, {
+    event: 'PostToolBatch', tag: 'A', provider: 'claude', toolIds: ['z1'], batchSize: 2,
+  });
+  assert.equal(dLimit.action, 'defer');
+  assert.equal(response('claude', dLimit, 'PostToolBatch'), '');
+  assert.equal(atLimit.calls, 11);
+  assert.equal(atLimit.admittedAt, now);
+  assert.equal(atLimit.starts.at(-1)[0], now);
+  assert.equal(atLimit.defer.reason, '5h reserve');
+
+  const fullQueue = traffic('claude', 10_000);
+  fullQueue.calls = 10;
+  fullQueue.counting = 'step';
+  fullQueue.batchSessions = { A: t0 };
+  fullQueue.waiters = Array.from({ length: 16 }, (_, i) => ({ token: 'w' + i, expires: now + 9e5, slot: now + 9e4 }));
+  const dQueue = admitStep(fullQueue, auto, now, 'b_q', stop, {
+    event: 'PostToolBatch', tag: 'A', provider: 'claude', toolIds: ['z2'], batchSize: 1,
+  });
+  assert.equal(dQueue.action, 'defer');
+  assert.equal(response('claude', dQueue, 'PostToolBatch'), '');
+  assert.equal(fullQueue.calls, 11);
+  assert.equal(fullQueue.admittedAt, now);
+  const d5 = fullQueue.due.find(d => d.label === '5h');
+  assert.ok(d5 && d5.slot >= now + dQueue.gap);
+
+  const waitThenDefer = traffic('claude', 10_000);
+  waitThenDefer.calls = 10;
+  waitThenDefer.counting = 'step';
+  waitThenDefer.batchSessions = { A: t0 };
+  const dWait = admitStep(waitThenDefer, auto, t0 + 2_000, 'b_w', t0 + 60_000, {
+    event: 'PostToolBatch', tag: 'A', provider: 'claude', toolIds: ['z3'], batchSize: 1,
+  });
+  assert.equal(dWait.action, 'wait');
+  assert.equal(waitThenDefer.calls, 10);
+  const dStop = admitStep(waitThenDefer, auto, t0 + 2_000, 'b_w', t0 + 2_000, {
+    event: 'PostToolBatch', tag: 'A', provider: 'claude', toolIds: ['z3'], batchSize: 1,
+  });
+  assert.equal(dStop.action, 'defer');
+  assert.equal(waitThenDefer.calls, 11);
 });
 
 test('P13: migrateToStep scales saved per-call price by 1.5x and relearns true per-step cost from the meter', () => {

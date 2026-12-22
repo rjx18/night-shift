@@ -55,7 +55,7 @@ For non-interactive setup (for example in scripts):
 
 **Important for Codex users:** Codex skips unreviewed project hooks until you approve them once. After installing, open your project in Codex and run `/hooks` to review and trust `.codex/hooks.json`.
 
-**Important for already-running sessions:** Claude Code, Codex, and AGY cache hook commands at session start. Start a fresh session (or resume in a new client) after installing so the 900-second hook timeout takes effect.
+**Already-running sessions:** Claude Code's settings file watcher normally picks up hook edits automatically (so running Claude sessions may pick up `PostToolBatch` without restarting, and the pacer handles both cases). Codex and AGY cache hook commands at session start, so start a fresh session (or reload an older client) after installing to make sure the 900-second hook timeout takes effect.
 
 ## Everyday commands
 

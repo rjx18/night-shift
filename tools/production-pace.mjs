@@ -1426,9 +1426,13 @@ export function admit(record, config, now, token, stop = now + hookBudgetMs) {
 // P13 A: group a session's parallel tool calls into one step.
 // - Claude PostToolBatch: fires once per batch before the next model request; counts 1 step and waits smoothly,
 //   never blocking/denying (refusals stay in PreToolUse). Deduplicates batch 1 against tool_use_ids already counted.
-// - Claude PreToolUse (for sessions known to fire PostToolBatch): gate-only check for real limits/holds; zero wait.
-// - PreToolUse without PostToolBatch (already-running Claude, Codex, Gemini): coalesces parallel calls from the same
-//   session within burstWindowMs (or while the burst's leader is waiting) into one shared step and one shared wait.
+//   If PostToolBatch returns defer (limit reached, 16 already waiting, or hook budget hit), the model request still
+//   goes out, so that step is still counted.
+// - Claude PreToolUse (for sessions known to fire PostToolBatch): limit/outage gate only; waits whenever a short-lived
+//   block (such as a meter refresh retry) clears inside the hook's budget, and refuses only when it does not.
+// - PreToolUse without PostToolBatch (Claude sessions before the settings file watcher picks up PostToolBatch, Codex,
+//   Gemini): coalesces parallel calls from the same session within burstWindowMs (or while the burst's leader is waiting)
+//   into one shared step and one shared wait.
 function pruneMap(obj, keep) {
   if (!obj) return {};
   const out = {};
@@ -1440,6 +1444,31 @@ function recordBatchSize(record, n) {
   if (!(n >= 1)) return;
   const prev = record.callsPerStep;
   record.callsPerStep = Number.isFinite(prev) ? +(prev * 0.85 + n * 0.15).toFixed(3) : n;
+}
+
+// P13: count an outgoing PostToolBatch step even when admit() returns defer, since PostToolBatch never blocks.
+function countBatchDefer(record, config, now, result, tag) {
+  const p = budget(record, now, config);
+  const bridge = result.bridge ?? p.bridge;
+  record.admittedAt = now;
+  record.modeAt = { ...record.modeAt, [bridge ? 'credits' : 'included']: now };
+  record.slot = now;
+  record.bridge = bridge;
+  delete record.allowance;
+  if (!result.blocked) {
+    const prevDue = sameMode(record, { bridge }) ? (record.due ?? []).filter(d => d.until > now) : [];
+    record.due = p.rates.filter(r => !r.hold).map(r => {
+      const prev = prevDue.find(d => d.label === r.label &&
+        (d.since != null ? d.since === r.since : Math.abs(d.until - r.until) <= 30_000));
+      return {
+        label: r.label, until: r.until, since: r.since, v: 2, basis: r.basis,
+        slot: Math.max(prev?.slot ?? 0, now + gapFor(r, config)),
+      };
+    });
+  }
+  record.calls = (record.calls ?? 0) + 1;
+  record.starts = [...(record.starts ?? []), [now, tag || workerTag]].slice(-startsCap);
+  if (bridge) record.paidCalls = (record.paidCalls ?? 0) + 1;
 }
 
 export function admitStep(record, config, now, token, stop = now + hookBudgetMs, meta = {}) {
@@ -1466,29 +1495,46 @@ export function admitStep(record, config, now, token, stop = now + hookBudgetMs,
       for (const id of toolIds) delete record.preCounted[id];
       return { action: 'start', grouped: true, reason: 'batch already counted in PreToolUse' };
     }
-    return admit(record, config, now, token, stop);
+    const result = admit(record, config, now, token, stop);
+    if (result.action === 'defer') {
+      countBatchDefer(record, config, now, result, tag);
+      return { ...result, counted: true };
+    }
+    return result;
   }
 
   // Claude PreToolUse when this session has already fired PostToolBatch: real-limit gate only.
+  // Match admit(): wait whenever the next slot fits inside the hook's time budget; refuse only when it does not.
   if (provider === 'claude' && tag && record.batchSessions?.[tag]) {
     const plan = reserve(record, config, now, 0);
     record.id = config.id;
     record.lastHook = now;
     if (plan.blocked) {
-      record.defer = { at: now, slot: plan.slot, reason: plan.reason };
-      return { action: 'defer', ...plan };
+      if (plan.slot <= now || plan.slot > stop || now >= stop) {
+        record.defer = { at: now, slot: plan.slot, reason: plan.reason };
+        return { action: 'defer', ...plan };
+      }
+      return { action: 'wait', gate: true, ...plan };
     }
     return { action: 'start', gate: true, ...plan, reason: 'PostToolBatch paces this session' };
   }
 
-  // PreToolUse with a known session tag (running Claude without PostToolBatch, Codex, Gemini):
+  // PreToolUse with a known session tag (Claude sessions that have not fired PostToolBatch yet, Codex, Gemini):
   // coalesce simultaneous parallel calls from one session into one step and one wait.
   if (tag) {
     migrateToStep(record);
     const activeBurst = record.bursts?.[tag];
     if (activeBurst && activeBurst.token !== token) {
       const plan = reserve(record, config, now, 0);
-      if (plan.blocked) return { action: 'defer', ...plan };
+      record.id = config.id;
+      record.lastHook = now;
+      if (plan.blocked) {
+        if (plan.slot <= now || plan.slot > stop || now >= stop) {
+          record.defer = { at: now, slot: plan.slot, reason: plan.reason };
+          return { action: 'defer', ...plan };
+        }
+        return { action: 'wait', grouped: true, ...plan };
+      }
       if (activeBurst.started && now - activeBurst.startedAt <= burstWindowMs) {
         activeBurst.size = (activeBurst.size ?? 1) + 1;
         recordBatchSize(record, activeBurst.size);
@@ -1496,7 +1542,10 @@ export function admitStep(record, config, now, token, stop = now + hookBudgetMs,
         return { action: 'start', grouped: true, ...plan, reason: 'grouped in active step' };
       }
       if (!activeBurst.started && activeBurst.expires > now) {
-        if (activeBurst.slot > stop || now >= stop) return { action: 'defer', ...plan, slot: activeBurst.slot };
+        if (activeBurst.slot > stop || now >= stop) {
+          record.defer = { at: now, slot: activeBurst.slot, reason: plan.reason };
+          return { action: 'defer', ...plan, slot: activeBurst.slot };
+        }
         if (activeBurst.slot > now) {
           return { action: 'wait', grouped: true, ...plan, slot: activeBurst.slot };
         }
@@ -1683,7 +1732,7 @@ async function check(key, config) {
   }
   const token = randomUUID();
   const stop = key === 'gemini' ? turnBudget(started, deadline, printAge()) : deadline;
-  return waitForSlot({
+  const result = await waitForSlot({
     config, stop, current: () => state('switch'), sample: live => refresh(key, live),
     attempt: live => locked(key, record => {
       if (!active(live.id)) return { action: 'changed' };
@@ -1691,14 +1740,38 @@ async function check(key, config) {
       if (record.probe?.expires > now) {
         return { action: 'wait', slot: now + 500, nextRead: record.nextRead };
       }
-      const result = admitStep(record, localPolicy(key, live), now, token, stop, {
+      const res = admitStep(record, localPolicy(key, live), now, token, stop, {
         ...hookMeta, tag: workerTag, provider: key,
       });
       record.hookSeconds = hostSeconds;
       save(key, record);
-      return { ...result, nextRead: record.nextRead };
+      return { ...res, nextRead: record.nextRead };
     }),
   });
+  if (hookMeta.event === 'PostToolBatch' && result?.action === 'defer' && !result.counted) {
+    await locked(key, record => {
+      const live = state('switch');
+      if (!active(live.id)) return;
+      const now = Date.now();
+      const toolIds = hookMeta.toolIds ?? [];
+      if (toolIds.length && record.preCounted && toolIds.some(id => id in record.preCounted)) {
+        for (const id of toolIds) delete record.preCounted[id];
+        save(key, record);
+        return;
+      }
+      const queue = tickets(record, live, now);
+      const idx = queue.findIndex(t => t.token === token);
+      if (idx >= 0) queue.splice(idx, 1);
+      record.waiters = queue;
+      migrateToStep(record);
+      if (workerTag) (record.batchSessions ??= {})[workerTag] = now;
+      recordBatchSize(record, hookMeta.batchSize || toolIds.length || 1);
+      countBatchDefer(record, localPolicy(key, live), now, result, workerTag);
+      record.defer = { at: now, slot: result.slot ?? now, reason: result.reason ?? 'client time budget' };
+      save(key, record);
+    });
+  }
+  return result;
 }
 
 const seconds = ms => (ms / 1000).toFixed(3) + 's';
