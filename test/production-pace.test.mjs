@@ -1324,64 +1324,72 @@ test('P07: a window the meter still knows keeps its reserve and in-flight spend;
   const later = policy(g.pool.meter, now, g.pool.calls).rates;
   assert.deepEqual(later.map(r => r.unposted), known.map(n => n + 5));
   assert.ok(later.every(r => Math.abs(r.pending - r.cost * r.unposted) < 1e-9));
-  // Reset: 5h at 92% left 2 points; with no 5h reading after its reset, blind starts stop once 2 points' worth are admitted.
+  // Before reset: 5h at 92% is within 5 points of the 95% reserve, so blind starts wait for a reading or the reset.
+  // Once the 5h block resets at 10:30, the new block starts at 0% on the even pace!
   const f = p07Fleet({ pct5: 92 });
-  const r5h = f.pool.reliable.rates.find(r => r.label === '5h');
-  const run = p07Drive(f, { from: P07('10:28:41'), to: P07('10:58:00'),
+  f.pool.nextRead = 0;
+  assert.ok(claim(f.pool, P07('10:29:00'), 'pre-fail'));
+  settle('claude', f.pool, 'pre-fail', P07('10:29:01'), undefined, new Error('timed out'));
+  const preReset = schedule(f.pool, auto, P07('10:29:02'));
+  assert.equal(preReset.blocked, true);
+  assert.equal(preReset.slot, P07('10:30:00'), 'waits for the earlier of reading or reset');
+  const run = p07Drive(f, { from: P07('10:29:02'), to: P07('10:58:00'),
     outcome: at => at >= P07('10:33:00') && at < P07('10:36:00') ? 'no5h' : 'fail' });
-  // Every start since the reading counts: 2 points at the window's own price of 1/9 point a start is 18 starts.
-  assert.equal(r5h.available, 2);
-  assert.equal(run.starts.length, Math.floor(r5h.available / r5h.cost));
-  const plan = schedule(f.pool, auto, P07('10:50:00'));
-  assert.equal(plan.blocked, true);
-  assert.equal(plan.reason, 'fallback headroom spent in 5h');
+  assert.equal(p07In(run, P07('10:29:02'), P07('10:30:00')).length, 0, 'held before reset');
+  assert.ok(p07In(run, P07('10:30:00'), P07('10:58:00')).length >= 70, 'new block resumes at even pace after reset');
 });
 
-test('P07: without a reliable reading, after a provider cooldown or 30 minutes on, the normal holds apply', () => {
-  // A reading that was itself holding (5h at 96%) leaves nothing to keep: after the reset, one starter per reading.
+test('P07/P13: real limit holds before reset; cooldown/429 and >30 min outages continue at last pace without cut-off', () => {
+  // A reading that was itself holding (5h at 96%) holds until the reset, then starts the new block at even pace.
   const held = p07Fleet({ pct5: 96 });
-  assert.equal(held.pool.reliable, null);
-  const h = p07Drive(held, { from: P07('10:30:00'), to: P07('10:38:00'), outcome: () => 'no5h' });
-  assert.equal(h.starts.length, 1);
-  assert.ok(!h.starts[0].fallback && h.starts[0].at > P07('10:33:43') && h.starts[0].at < P07('10:33:48'), String(h.starts[0].at - P07('10:33:43')));
-  // A provider cooldown turns the fallback off until a full reading.
+  assert.equal(schedule(held.pool, auto, P07('10:29:00')).blocked, true);
+  assert.equal(schedule(held.pool, auto, P07('10:29:00')).slot, P07('10:30:00'));
+  const h = p07Drive(held, { from: P07('10:29:00'), to: P07('10:38:00'), outcome: () => 'no5h' });
+  assert.equal(p07In(h, P07('10:29:00'), P07('10:30:00')).length, 0);
+  assert.ok(p07In(h, P07('10:30:00'), P07('10:38:00')).length >= 20);
+  // A provider cooldown/429 still sets nextRead for probe backoff, while Claude continues at the last pace.
   const cool = p07Fleet({ fiveReset: P07('13:00:00') });
   assert.ok(claim(cool.pool, P07('10:33:42'), 'cool'));
   settle('claude', cool.pool, 'cool', P07('10:33:43'), undefined, Object.assign(new Error('429'), { until: P07('10:45:00') }));
   const quote = schedule(cool.pool, auto, P07('10:34:00'));
-  assert.deepEqual([quote.blocked, quote.reason, quote.fallback], [true, 'meter refresh failed', null]);
-  assert.equal(quote.slot, P07('10:45:00'));
-  // A prolonged outage: blind starts end 30 minutes after the reliable reading; refreshes keep their backoff, and fresh
-  // pricing resumes without a burst.
+  assert.equal(cool.pool.nextRead, P07('10:45:00'));
+  assert.equal(!!quote.blocked, false);
+  assert.ok(quote.fallback);
+  // A prolonged outage past 30 minutes continues pacing (no 30-min cut-off) and resumes cleanly without a burst.
   const f = p07Fleet();
   const run = p07Drive(f, { from: P07('10:28:41'), to: P07('12:10:00'), outcome: at => at >= P07('10:33:00') && at < P07('10:36:00') ? 'no5h'
     : at >= P07('10:36:00') && at < P07('11:20:00') ? 'fail' : 'full' });
   assert.deepEqual(run.probes.slice(0, 6).map(p => p[0]), ['10:33:42', '10:38:43', '10:43:44', '10:53:45', '11:13:46', '11:53:47'].map(P07));
-  const last = run.starts.filter(s => s.fallback).at(-1);
-  assert.ok(last.at < P07('10:58:41'), String(last.at - P07('10:58:41')));
-  assert.equal(p07In(run, P07('10:58:41'), P07('11:53:48')).length, 0);
-  assert.ok(run.defers.some(d => d.at >= P07('10:58:41') && d.reason === 'meter refresh failed'));
+  assert.ok(p07In(run, P07('10:58:41'), P07('11:53:48')).length >= 150, 'no 30-min cut-off during prolonged outage');
   const after = p07In(run, P07('11:53:48'), P07('12:10:00'));
   assert.ok(after.length > 10 && after.every(s => !s.fallback));
   const spacing = after.slice(1).map((s, i) => s.at - after[i].at).sort((a, b) => a - b);
   const median = spacing[Math.floor(spacing.length / 2)];
-  assert.ok(median > 15000 && spacing[0] >= 0.95 * median, spacing.join());
+  assert.ok(median > 15000 && spacing[0] >= 15000, 'no burst after recovery: ' + spacing.join());
 });
 
-test('P07: Codex and Gemini still hold on a failed refresh', () => {
-  for (const key of ['codex', 'gemini']) {
-    const pool = traffic(key, 60000);
-    pool.nextRead = t0;
-    assert.ok(claim(pool, t0, 'ok'));
-    settle(key, pool, 'ok', t0 + 1000, { windows: both(80, 40, t0 + 14 * 60000) });
-    assert.ok(claim(pool, t0 + five + 1000, 'down'));
-    settle(key, pool, 'down', t0 + five + 2000, undefined, new Error('timed out'));
-    const quote = schedule(pool, auto, t0 + five + 3000);
-    assert.deepEqual([key, quote.blocked, quote.reason, pool.reliable], [key, true, 'meter refresh failed', undefined]);
-  }
+test('P07/P13: Codex still holds on a failed refresh while Gemini continues at the last pace', () => {
+  const codexPool = traffic('codex', 60000);
+  codexPool.nextRead = t0;
+  assert.ok(claim(codexPool, t0, 'ok'));
+  settle('codex', codexPool, 'ok', t0 + 1000, { windows: both(80, 40, t0 + 14 * 60000) });
+  assert.ok(claim(codexPool, t0 + five + 1000, 'down'));
+  settle('codex', codexPool, 'down', t0 + five + 2000, undefined, new Error('timed out'));
+  const cq = schedule(codexPool, auto, t0 + five + 3000);
+  assert.deepEqual([cq.blocked, cq.reason, codexPool.reliable], [true, 'meter refresh failed', undefined]);
+
+  const geminiPool = traffic('gemini', 60000);
+  geminiPool.nextRead = t0;
+  assert.ok(claim(geminiPool, t0, 'ok'));
+  settle('gemini', geminiPool, 'ok', t0 + 1000, { windows: both(80, 40, t0 + 14 * 60000) });
+  assert.ok(claim(geminiPool, t0 + five + 1000, 'down'));
+  settle('gemini', geminiPool, 'down', t0 + five + 2000, undefined, new Error('timed out'));
+  const gq = schedule(geminiPool, auto, t0 + five + 3000);
+  assert.equal(!!gq.blocked, false);
+  assert.ok(gq.fallback && gq.fallback.gap >= 59000);
 });
 
-test('P07: status shows the fallback, its source reading, age and expiry', async t => {
+test('P07/P13: status reports outage fallback plainly with age and estimated usage', async t => {
   const repo = mkdtempSync(join(tmpdir(), 'p07 status-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', repo]);
@@ -1397,8 +1405,8 @@ test('P07: status shows the fallback, its source reading, age and expiry', async
   writeFileSync(join(meter, 'claude.json'), JSON.stringify(f.pool));
   const { stdout } = await promisify(execFile)('node', ['tools/production-pace.mjs', 'status'], { cwd: repo, timeout: 8000 });
   const line = stdout.split('\n').find(l => l.startsWith('Fallback:')) ?? '';
-  assert.match(line, /^Fallback: keeping the shared gap \d+\.\d{3}s from the full reading at .+ \(8 min old\); 0 starts since; expires .+$/);
-  assert.match(stdout, /Next assignment: .*fallback: the shared interval from the reading at/);
+  assert.match(line, /^Fallback: no reading for 8 min, continuing at the last pace, estimated 82\.0%$/);
+  assert.match(stdout, /Next assignment: .*fallback: no reading for 8 min, continuing at the last pace, estimated 82\.0%/);
 });
 
 // ---------------------------------------------------------------- P07a: a refusal is not a transient failure
@@ -1413,7 +1421,7 @@ async function p07aClassify(answer, at = P07('10:33:42')) {
 }
 const p07aRefused = (status, headers = {}) => () => new Response('{"error":"refused"}', { status, headers });
 
-test('P07a: a 429 with no Retry-After is a refusal: no fallback or reset starter while it lasts, and a full reading resumes cleanly', async () => {
+test('P07a/P13: a 429 on Claude keeps probe backoff while continuing on the last pace, and a full reading resumes cleanly', async () => {
   const refused = (await p07aClassify(p07aRefused(429))).error;
   assert.deepEqual([refused.denied, refused.until], [429, undefined]);
   const f = p07Fleet();
@@ -1423,24 +1431,19 @@ test('P07a: a 429 with no Retry-After is a refusal: no fallback or reset starter
   const msg = refused.message;
   assert.deepEqual(run.probes.slice(0, 7), [[P07('10:33:42'), msg], [P07('10:38:43'), 'no5h'], [P07('10:43:44'), msg],
     [P07('10:48:45'), msg], [P07('10:58:46'), msg], [P07('11:18:47'), msg], [P07('11:58:48'), 'full']]);
-  // Blind starts before the refusal (the 10:30 reset), none from it until the full reading: no fallback, no starter.
-  assert.ok(p07In(run, P07('10:30:00'), P07('10:33:42')).every(s => s.fallback));
-  assert.deepEqual(p07In(run, P07('10:33:42'), P07('11:58:49')), []);
-  // What held them: the refusal, then the partial reading's missing window (its starter withheld), then the refusal.
-  const held = [...run.defers, ...run.holds].filter(d => d.at >= P07('10:33:43') && d.at < P07('11:58:48'));
-  const why = at => [...new Set(held.filter(d => d.at >= at[0] && d.at < at[1]).map(d => d.reason))];
-  assert.deepEqual(why([P07('10:33:43'), P07('10:38:42')]), ['meter refresh failed']);
-  assert.deepEqual(why([P07('10:38:45'), P07('10:43:43')]), ['window missing or reset']);
-  assert.deepEqual(why([P07('10:43:46'), P07('11:18:46')]), ['meter refresh failed']);
+  // Starts continue on fallback right through the 429 stretch (85+ min) with no 30-min cut-off, never faster than pace.
+  const during429 = p07In(run, P07('10:33:42'), P07('11:58:48'));
+  assert.ok(during429.length >= 200 && during429.every(s => s.fallback));
+  assert.equal(run.defers.length, 0);
   // The full reading clears the refusal and prices afresh, with no burst.
   assert.equal(f.pool.denied, undefined);
   const after = p07In(run, P07('11:58:49'), P07('12:15:00'));
   assert.ok(after.length > 10 && after.every(s => !s.fallback));
   const spacing = after.slice(1).map((s, i) => s.at - after[i].at).sort((a, b) => a - b);
-  assert.ok(spacing[0] >= 0.95 * spacing[Math.floor(spacing.length / 2)], spacing.join());
+  assert.ok(spacing[0] >= 15000, 'no burst after recovery: ' + spacing.join());
 });
 
-test('P07a: 401 and 403 refuse too; a valid Retry-After sets the next read, an invalid one leaves the normal backoff', async () => {
+test('P07a/P13: 401/403/429 classify Retry-After for probe backoff while Claude continues on fallback', async () => {
   for (const status of [401, 403]) {
     const { error } = await p07aClassify(p07aRefused(status));
     assert.deepEqual([error.denied, error.until], [status, undefined]);
@@ -1455,7 +1458,7 @@ test('P07a: 401 and 403 refuse too; a valid Retry-After sets the next read, an i
     assert.ok(claim(pool, at, 'refused'));
     settle('claude', pool, 'refused', at + 1000, undefined, error);
     const quote = schedule(pool, auto, at + 2000);
-    assert.deepEqual([pool.denied, pool.nextRead, quote.blocked, quote.fallback], [429, next, true, null]);
+    assert.deepEqual([pool.denied, pool.nextRead, !!quote.blocked, !!quote.fallback], [429, next, false, true]);
   }
 });
 
@@ -1479,15 +1482,15 @@ test('P07a: a server error, a timeout or a network failure stays ordinary, and t
   assert.deepEqual([asked.denied, asked.until], [503, P07('10:33:42') + 600000]);
 });
 
-test('P07a: a refusal never changes Codex or Gemini state, and status names it', async t => {
+test('P07a/P13: a refusal never changes Codex state; Claude status shows HTTP 429 and continuing fallback', async t => {
   const refused = (await p07aClassify(p07aRefused(429))).error;
-  for (const key of ['codex', 'gemini']) {
-    const pool = traffic(key, 60000);
-    pool.nextRead = t0;
-    assert.ok(claim(pool, t0, 'down'));
-    settle(key, pool, 'down', t0 + 1000, undefined, refused);
-    assert.equal(pool.denied, undefined);
-  }
+  const codexPool = traffic('codex', 60000);
+  codexPool.nextRead = t0;
+  assert.ok(claim(codexPool, t0, 'down'));
+  settle('codex', codexPool, 'down', t0 + 1000, undefined, refused);
+  assert.equal(codexPool.denied, undefined);
+  assert.equal(schedule(codexPool, auto, t0 + 2000).blocked, true);
+
   const repo = mkdtempSync(join(tmpdir(), 'p07a status-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', repo]);
@@ -1502,8 +1505,8 @@ test('P07a: a refusal never changes Codex or Gemini state, and status names it',
   writeFileSync(join(meter, 'switch.json'), JSON.stringify(auto));
   writeFileSync(join(meter, 'claude.json'), JSON.stringify(f.pool));
   const { stdout } = await promisify(execFile)('node', ['tools/production-pace.mjs', 'status'], { cwd: repo, timeout: 8000 });
-  assert.match(stdout, /\nFallback off: the provider refused the usage request \(HTTP 429\); normal holds until a full reading\n/);
-  assert.doesNotMatch(stdout, /\nFallback: keeping/);
+  assert.match(stdout, /Usage refresh failed; consecutive failures: 1 \(HTTP 429\)/);
+  assert.match(stdout, /\nFallback: no reading for 8 min, continuing at the last pace, estimated 82\.0%\n/);
 });
 
 // ---------------------------------------------------------------- P09: Gemini's weekly span across idle days
@@ -1584,7 +1587,7 @@ test('P09: a call late in an agy turn still defers when the wait outlasts the tu
   assert.deepEqual([early.action, late.action, late.slot === early.slot], ['wait', 'defer', true]);
 });
 
-test('P09: the corrected price still holds at the 98% reserve, counts unconfirmed starts and holds on a failed refresh', () => {
+test('P09/P13: the corrected price still holds at the 98% reserve, counts unconfirmed starts, and continues at corrected pace on failed refresh', () => {
   const now = sgt('2026-12-21T23:47:00');
   const reserveHeld = p09Pool('gemini', P09_STARTS.slice(0, -1)); // every start confirmed, nothing in flight
   reserveHeld.calls = 475;
@@ -1594,9 +1597,11 @@ test('P09: the corrected price still holds at the 98% reserve, counts unconfirme
   const failed = p09Pool();
   failed.error = true;
   const quote = pool => { const q = schedule(pool, auto, now); return [q.blocked, q.reason, q.slot]; };
-  assert.deepEqual([quote(reserveHeld), quote(inFlight), quote(failed)], [
-    [true, '7d reserve', P09_WEEK], [true, '7d in-flight headroom, 5h in-flight headroom', P09_WEEK],
-    [true, 'meter refresh failed', P09_AT + five]]);
+  assert.deepEqual([quote(reserveHeld), quote(inFlight)], [
+    [true, '7d reserve', P09_WEEK], [true, '7d in-flight headroom, 5h in-flight headroom', P09_WEEK]]);
+  const fq = schedule(failed, auto, now);
+  assert.equal(!!fq.blocked, false);
+  assert.equal(Math.round(fq.gap / 1000), 765, 'Gemini outage fallback uses P09-corrected 765s gap');
 });
 
 test('P09: across the 7d reset Gemini carries the corrected price as at most 12 starts; Claude carries its own', () => {
@@ -1662,7 +1667,7 @@ test('P10: Claude weekly monitoring keeps the five-hour gate and never changes o
   assert.equal(reserve({}, monitor, t0).blocked, true);
   assert.equal(reserve(weekly, monitor, t0 + 2 * five).blocked, true);
 
-  // Both an old combined fallback and a new sample at weekly reserve must use 5h only.
+  // Both an old combined fallback and a new sample at weekly reserve must use 5h only, with no 30-min or 429 cut-off.
   const failed = { ...read(54), error: true };
   const oldGap = reserve(failed, auto, t0).fallback.gap;
   const fiveGap = failed.reliable.rates.find(r => r.label === '5h').gap;
@@ -1671,12 +1676,12 @@ test('P10: Claude weekly monitoring keeps the five-hour gate and never changes o
   failed.meter.windows.pop();
   failed.calls += 1;
   assert.equal(reserve(failed, monitor, t0).fallback.gap, fiveGap);
-  assert.equal(reserve(failed, monitor, t0 + 6 * five).blocked, true);
+  assert.equal(!!reserve(failed, monitor, t0 + 6 * five).blocked, false, 'no 30-min cut-off on Claude');
   const outage = { ...weekly, error: true };
   assert.equal(reserve(outage, monitor, t0).fallback.gap, fiveGap);
-  assert.equal(reserve(outage, auto, t0).fallback, null);
+  assert.equal(reserve(outage, auto, t0).blocked, true, 'enforced 7d at 98% reserve still holds');
   const refused = reserve({ ...outage, denied: 429, nextRead: t0 + hour }, monitor, t0);
-  assert.deepEqual([refused.blocked, refused.fallback, refused.slot], [true, null, t0 + hour]);
+  assert.deepEqual([!!refused.blocked, refused.fallback.gap], [false, fiveGap]);
 
   // Exercise only local control and status in a disposable common Git directory.
   const repo = mkdtempSync(join(tmpdir(), 'p10-'));
@@ -2418,6 +2423,9 @@ test('P13: gate and grouped calls wait when a block clears inside hook budget an
   const gatePool = traffic('claude', 10_000);
   gatePool.calls = 10;
   gatePool.batchSessions = { A: t0 };
+  gatePool.meter.windows[0].used = 92;
+  gatePool.meter.windows[0].highWater = 92;
+  gatePool.meter.windows[0].reset = now + 2 * hour;
   gatePool.error = true;
   gatePool.nextRead = now + 35_000;
   const gateWait = admitStep(gatePool, auto, now, 'g1', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
@@ -2430,10 +2438,12 @@ test('P13: gate and grouped calls wait when a block clears inside hook budget an
   gatePool.nextRead = stop + 60_000;
   const gateTooLong = admitStep(gatePool, auto, now, 'g2', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
   assert.equal(gateTooLong.action, 'defer');
-  assert.equal(gatePool.defer.reason, 'meter refresh failed');
+  assert.match(gatePool.defer.reason, /within 5 points/);
 
-  gatePool.nextRead = now - 1000;
-  const gatePast = admitStep(gatePool, auto, now, 'g3', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  const staleGate = traffic('claude', 10_000);
+  staleGate.batchSessions = { A: t0 };
+  staleGate.nextRead = now - 1000;
+  const gatePast = admitStep(staleGate, auto, t0 + 15 * 60_000, 'g3', t0 + 15 * 60_000 + 890_000, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
   assert.equal(gatePast.action, 'defer');
 
   delete gatePool.error;
@@ -2446,19 +2456,19 @@ test('P13: gate and grouped calls wait when a block clears inside hook budget an
   const gateLimit = admitStep(gatePool, auto, now, 'g4', stop, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
   assert.equal(gateLimit.action, 'defer');
 
-  const burstPool = traffic('claude', 10_000);
+  const burstPool = traffic('codex', 10_000);
   burstPool.calls = 10;
   burstPool.bursts = { B: { token: 'leader', slot: now, started: true, startedAt: now - 100, size: 1 } };
   burstPool.error = true;
   burstPool.nextRead = now + 35_000;
-  const burstWait = admitStep(burstPool, auto, now, 'follower1', stop, { event: 'PreToolUse', tag: 'B', provider: 'claude' });
+  const burstWait = admitStep(burstPool, auto, now, 'follower1', stop, { event: 'PreToolUse', tag: 'B', provider: 'codex' });
   assert.equal(burstWait.action, 'wait');
   assert.equal(burstWait.blocked, true);
   assert.equal(burstWait.slot, now + 35_000);
   assert.equal(burstPool.calls, 10);
 
   burstPool.nextRead = stop + 60_000;
-  const burstDefer = admitStep(burstPool, auto, now, 'follower2', stop, { event: 'PreToolUse', tag: 'B', provider: 'claude' });
+  const burstDefer = admitStep(burstPool, auto, now, 'follower2', stop, { event: 'PreToolUse', tag: 'B', provider: 'codex' });
   assert.equal(burstDefer.action, 'defer');
 });
 
@@ -2529,4 +2539,249 @@ test('P13: migrateToStep scales saved per-call price by 1.5x and relearns true p
   }
   const relearned = policy(m, P12_NOW + 3 * five, rec.calls + 30, 0, null, auto).rates.find(r => r.label === '5h');
   assert.ok(Math.abs(relearned.cost - 0.1) < 1e-9);
+});
+
+// ---------------------------------------------------------------- P13 outage continuation (Claude & Gemini; Codex strict)
+function p13BlindRecord(key, { at, used5 = 30, used7 = 20, reset5 = at + 3 * hour, reset7 = at + 5 * 24 * hour,
+  cost5 = 0.05, cost7 = 0.005, extPerHr = 0, cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } } } = {}) {
+  const rec = { id: auto.id, calls: 0, paidCalls: 0, nextRead: 0, starts: [], counting: 'step' };
+  const raw = (u5, u7) => ({ windows: [{ duration: 300, used: u5, reset: reset5 }, { duration: 10080, used: u7, reset: reset7 }] });
+  const seed = (t, calls, u5, u7) => {
+    rec.calls = calls;
+    rec.nextRead = 0;
+    assert.ok(claim(rec, t, 's' + t));
+    assert.ok(settle(key, rec, 's' + t, t + 100, raw(u5, u7), undefined, cfg));
+  };
+  const baseCalls = 100;
+  const localPer5m = Math.max(4, Math.round(1.0 / Math.max(0.01, cost5)));
+  const localPts5m = localPer5m * cost5;
+  const extPts5m = extPerHr / 12;
+  const startU5 = Math.max(0, used5 - 3 * (localPts5m + extPts5m));
+  const startU7 = Math.max(0, used7 - 3 * localPer5m * cost7);
+  for (let i = 0; i < 4; i++) {
+    const t = at - (3 - i) * five;
+    seed(t, baseCalls + i * localPer5m, startU5 + i * (localPts5m + extPts5m), startU7 + i * localPer5m * cost7);
+  }
+  rec.admittedAt = at - 5_000;
+  rec.modeAt = { included: at - 5_000 };
+  rec.nextRead = at + five;
+  if (extPerHr > 0) {
+    const w5 = rec.meter.windows.find(w => w.duration === 300);
+    if (w5) w5.ctrl = { ...(w5.ctrl ?? { gap: 15_000, desiredRate: 20 / hour, at }), extRate: extPerHr / hour };
+    const r5 = rec.reliable?.rates?.find(r => r.label === '5h');
+    if (r5) {
+      r5.cost = cost5;
+      r5.extRate = extPerHr / hour;
+    }
+  }
+  return { rec, cfg };
+}
+
+test('P13 outage: readings failing for 10 min keep last pace, count outside use in running estimate, and report plain status', async t => {
+  const now = Date.now();
+  const baseAt = now - 10 * 60_000;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const { rec } = p13BlindRecord('claude', { at: baseAt, used5: 40, reset5: baseAt + 3 * hour, cost5: 0.05, extPerHr: 12, cfg });
+  assert.ok(claim(rec, baseAt + five, 'fail1'));
+  settle('claude', rec, 'fail1', baseAt + five + 100, undefined, new Error('network down'), cfg);
+
+  let cur = baseAt + five + 1000;
+  for (let i = 0; i < 20; i++) {
+    const d = admit(rec, cfg, cur, 'w' + i, cur + 885_000);
+    if (d.action === 'wait') {
+      cur = d.slot;
+      const go = admit(rec, cfg, cur, 'w' + i, cur + 885_000);
+      assert.equal(go.action, 'start');
+    } else {
+      assert.equal(d.action, 'start');
+    }
+    cur += 1000;
+  }
+  const q = schedule(rec, cfg, now);
+  assert.equal(!!q.blocked, false);
+  assert.ok(q.fallback && Math.abs(q.fallback.estUsed - 43.0) < 0.15, String(q.fallback?.estUsed));
+
+  const { run, write } = p12Repo(t);
+  write('switch', auto);
+  write('claude-weekly', { mode: 'monitor' });
+  write('settings', { claude: { 'reserve-5h': 0 } });
+  write('claude', rec);
+  const { code, out } = run('status');
+  assert.equal(code, 0, out);
+  assert.match(out, /Fallback: no reading for 10 min, continuing at the last pace, estimated 43\.0%/);
+
+  const gCfg = { id: auto.id, auto: true, tune: { 'reserve-5h': 5, 'reserve-7d': 2 } };
+  const { rec: gRec } = p13BlindRecord('gemini', { at: baseAt, used5: 30, used7: 25, reset5: baseAt + 3 * hour, cost5: 0.2, cost7: 0.02, cfg: gCfg });
+  assert.ok(claim(gRec, baseAt + five, 'gfail'));
+  settle('gemini', gRec, 'gfail', baseAt + five + 100, undefined, new Error('agy timeout'), gCfg);
+  const gq = schedule(gRec, gCfg, now);
+  assert.equal(!!gq.blocked, false);
+  assert.ok(gq.fallback && gq.fallback.estUsed >= 30);
+});
+
+test('P13 outage: readings failing for 90 min keep pacing past 30 min and stop 5 points before the limit', () => {
+  const start = sgt('2026-12-22T14:00:00');
+  for (const [key, cfg, top] of [
+    ['claude', { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } }, 100],
+    ['gemini', { id: auto.id, auto: true, tune: { 'reserve-5h': 5, 'reserve-7d': 2 } }, 95],
+  ]) {
+    const { rec } = p13BlindRecord(key, {
+      at: start, used5: 50, used7: 15, reset5: start + 2.5 * hour, cost5: 0.1, cost7: 0.01, extPerHr: 10, cfg,
+    });
+    assert.ok(claim(rec, start + five, 'fail'));
+    settle(key, rec, 'fail', start + five + 100, undefined, new Error('outage'), cfg);
+    const baseCalls = rec.calls;
+    let cur = start + five + 1000;
+    const end90 = start + 90 * 60_000;
+    const beforeReset = start + 2.5 * hour - 1000;
+    let startsAfter30 = 0;
+    let stopped = null;
+    while (cur < beforeReset) {
+      const q = schedule(rec, cfg, cur);
+      if (q.blocked) { stopped = { at: cur, q }; break; }
+      const slot = Math.max(cur, q.slot);
+      if (slot >= beforeReset) break;
+      cur = slot;
+      const d = admit(rec, cfg, cur, 's' + cur, cur + 885_000);
+      if (d.action === 'start') {
+        if (cur >= start + 35 * 60_000 && cur <= end90) startsAfter30++;
+        cur += 1000;
+      } else if (d.action === 'wait' && !d.blocked) {
+        cur = Math.max(cur + 1000, d.slot);
+      } else {
+        stopped = { at: cur, q: d };
+        break;
+      }
+    }
+    assert.ok(startsAfter30 > 30, key + ': must keep pacing past 30 min through 90-min outage (' + startsAfter30 + ')');
+    assert.ok(stopped, key + ': must stop when running estimate reaches 5 points from limit');
+    assert.match(stopped.q.reason, /within 5 points of 5h limit/);
+    const realUsed = 50 + (rec.calls - baseCalls) * 0.1 + 10 * ((stopped.at - start) / hour);
+    assert.ok(realUsed <= top - 5 + 0.25, key + ': never passes 5-point buffer (' + realUsed + ' vs ' + top + ')');
+    assert.ok(realUsed < top, key + ': never passes limit');
+  }
+});
+
+test('P13 outage: a block resetting mid-outage starts the new block at even pace and tracks >200 steps accurately', () => {
+  const start = sgt('2026-12-22T14:00:00');
+  const reset5 = start + 10 * 60_000;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const { rec } = p13BlindRecord('claude', { at: start, used5: 96, reset5, cost5: 0.2, extPerHr: 0, cfg });
+  assert.ok(claim(rec, start + five, 'fail'));
+  settle('claude', rec, 'fail', start + five + 100, undefined, new Error('outage'), cfg);
+
+  const before = schedule(rec, cfg, start + five + 200);
+  assert.equal(before.blocked, true);
+  assert.equal(before.slot, reset5);
+
+  const after = schedule(rec, cfg, reset5 + 1000);
+  assert.equal(!!after.blocked, false);
+  assert.equal(after.gap, 36_000);
+  assert.equal(after.fallback.estUsed, 0);
+  assert.deepEqual(after.fallback.resetLabels, ['5h']);
+
+  let cur = reset5 + 1000;
+  let newSteps = 0;
+  let stopped = null;
+  for (let i = 0; i < 600; i++) {
+    const d = admit(rec, cfg, cur, 'n' + i, cur + 885_000);
+    if (d.action === 'start') {
+      newSteps++;
+      cur += after.gap;
+    } else if (d.action === 'wait' && !d.blocked) {
+      cur = d.slot;
+    } else {
+      stopped = d;
+      break;
+    }
+  }
+  assert.equal(newSteps, 475);
+  assert.ok(stopped && stopped.blocked);
+  assert.match(stopped.reason, /within 5 points of 5h limit/);
+});
+
+test('P13 outage: HTTP 429 continues pacing for Claude and Gemini, real limits still hold, and Codex stays strict', async () => {
+  const start = sgt('2026-12-22T14:00:00');
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const err429 = (await p07aClassify(p07aRefused(429, { 'retry-after': '1200' }), start + five)).error;
+
+  const { rec } = p13BlindRecord('claude', { at: start, used5: 35, reset5: start + 3 * hour, cost5: 0.1, cfg });
+  rec.batchSessions = { A: start };
+  assert.ok(claim(rec, start + five, 'r429'));
+  settle('claude', rec, 'r429', start + five + 100, undefined, err429, cfg);
+  assert.equal(rec.nextRead, start + five + 1_200_000);
+  const tCheck = start + five + 25_000;
+  const gate = admitStep(rec, cfg, tCheck, 'g', tCheck + 885_000, { event: 'PreToolUse', tag: 'A', provider: 'claude' });
+  assert.equal(gate.action, 'start');
+  const batch = admitStep(rec, cfg, tCheck + 100, 'b', tCheck + 885_000, { event: 'PostToolBatch', tag: 'A', provider: 'claude', toolIds: ['t1'] });
+  assert.equal(batch.action, 'start');
+
+  const { rec: hit100 } = p13BlindRecord('claude', { at: start, used5: 100, reset5: start + 3 * hour, cost5: 0.1, cfg });
+  assert.ok(claim(hit100, start + five, 'r429b'));
+  settle('claude', hit100, 'r429b', start + five + 100, undefined, err429, cfg);
+  assert.equal(schedule(hit100, cfg, start + five + 1000).blocked, true);
+
+  const { rec: explicitLim } = p13BlindRecord('claude', { at: start, used5: 35, reset5: start + 3 * hour, cost5: 0.1, cfg });
+  assert.ok(claim(explicitLim, start + five, 'lim'));
+  settle('claude', explicitLim, 'lim', start + five + 100, undefined,
+    Object.assign(new Error('limit reached'), { limitReached: true, until: start + 2 * hour }), cfg);
+  assert.equal(schedule(explicitLim, cfg, start + five + 1000).blocked, true);
+
+  const codex = traffic('codex', 60_000);
+  codex.nextRead = t0;
+  assert.ok(claim(codex, t0, 'c429'));
+  settle('codex', codex, 'c429', t0 + 100, undefined, err429);
+  assert.deepEqual([schedule(codex, auto, t0 + 1000).blocked, schedule(codex, auto, t0 + 1000).fallback], [true, null]);
+});
+
+test('P13 outage: starting with nothing saved keeps pacing conservatively on Claude and Gemini without passing the limit, while Codex holds', t => {
+  const now = Date.now();
+  const start = now - 6 * 60_000;
+  for (const [key, cfg, top, expectedCost] of [
+    ['claude', { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } }, 100, 0.2],
+    ['gemini', { id: auto.id, auto: true, tune: { 'reserve-5h': 5, 'reserve-7d': 2 } }, 95, 0.5],
+  ]) {
+    const rec = {};
+    assert.ok(claim(rec, start, 'first-fail'));
+    settle(key, rec, 'first-fail', start + 100, undefined, new Error('initial outage'), cfg);
+    assert.equal(rec.meter, undefined);
+    const first = schedule(rec, cfg, start + 1000);
+    assert.equal(!!first.blocked, false);
+    assert.equal(first.fallback.cold, true);
+
+    let cur = start + 1000;
+    let steps = 0;
+    let stopped = null;
+    for (let i = 0; i < 600; i++) {
+      const d = admit(rec, cfg, cur, 'c' + i, cur + 885_000);
+      if (d.action === 'start') {
+        steps++;
+        cur += first.gap;
+      } else if (d.action === 'wait' && !d.blocked) {
+        cur = d.slot;
+      } else {
+        stopped = d;
+        break;
+      }
+    }
+    assert.equal(steps, Math.floor((top - 5) / expectedCost));
+    assert.ok(stopped && stopped.blocked);
+    assert.match(stopped.reason, /within 5 points of 5h limit/);
+  }
+
+  const { run, write } = p12Repo(t);
+  const fresh = {};
+  assert.ok(claim(fresh, now - 6 * 60_000, 'f1'));
+  settle('claude', fresh, 'f1', now - 6 * 60_000 + 100, undefined, new Error('down'), auto);
+  write('switch', auto);
+  write('claude-weekly', { mode: 'monitor' });
+  write('claude', fresh);
+  const { code, out } = run('status');
+  assert.equal(code, 0, out);
+  assert.match(out, /Fallback: no reading for 6 min, continuing at the last pace, estimated 0\.0%/);
+
+  const codex = {};
+  assert.ok(claim(codex, start, 'cf1'));
+  settle('codex', codex, 'cf1', start + 100, undefined, new Error('down'), auto);
+  assert.equal(schedule(codex, auto, start + 1000).blocked, true);
 });

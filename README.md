@@ -182,7 +182,7 @@ Because each computer keeps only local pacing state (no shared coordinator serve
 
 - **No cross-machine lock.** Two computers sharing one account do not talk to each other; synchronized probes near the ceiling can drift ~0.5–1.0 points past the reserve, and an unpriced new machine joining late on heavy turns can overrun 100% (see above).
 - **Cannot stop unhooked usage.** Web chats, mobile apps, or other folders without the hook still spend your account quota. Night Shift detects that external usage on its next 5-minute refresh and slows hooked agents down, but it cannot block tools outside its hooks.
-- **Cannot override provider limits or outages.** If the provider returns `401`, `403`, or `429` (with or without `Retry-After`), Night Shift pauses and respects the refusal rather than retrying aggressively.
+- **Cannot override provider limits.** Real usage limits reported by the provider always hold until reset. When a usage probe fails or returns `401`/`403`/`429`, Night Shift backs off probing (respecting `Retry-After`); Claude and Gemini continue at their last pace using a running estimate and pause 5 points before the limit, while Codex pauses immediately on failed reads to protect paid credits.
 - **Cannot grant extra permissions.** The hook only waits or denies (`PACING DEFER`); it never auto-approves tool permissions.
 - **Cannot auto-trust Codex hooks.** Codex requires you to approve `.codex/hooks.json` once via `/hooks`.
 

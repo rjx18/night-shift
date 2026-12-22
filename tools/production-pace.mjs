@@ -53,8 +53,9 @@ const creditSpanStarts = 6;     // P06: a recent credit price needs this many pa
 const creditTickCap = 96;       // P06: credit readings kept (unchanged ones are not added, so idle never erases them)
 const startsCap = 200;          // compact local admissions kept for observed gaps: time and session tag only
 const workerGapMs = 5 * 60_000; // aim: under five minutes between one worker's successive starts
-const fallbackMs = 30 * 60_000; // P07: how long a reliable reading's shared interval may stand in for a blind meter
-const fallbackKeys = ['claude']; // P07: providers that keep their last reliable interval; the others hold as before
+const fallbackKeys = ['claude', 'gemini']; // P13: providers that continue at last pace on failed reads (Codex keeps strict holds to protect credits)
+const blindStopMargin = 5;        // P13: wait for a reading or reset when blind estimate comes within 5 points of limit
+const coldStepCost = { claude: 0.2, gemini: 0.5 }; // P13: conservative cost/step when starting with nothing saved
 const lagKeys = ['gemini'];      // P09: providers whose spans charge a quiet rise only inside one turn of the last start
 const turnLagMs = 30 * 60_000 + settleMs; // P09: an agy turn's 30-minute wall deadline, then the billing settle
 const resetDrop = 10;             // P12: a weekly fall this large, read twice, is a claimed reset (with a target set)
@@ -328,10 +329,10 @@ function localPolicy(key, config) {
   const local = key === 'claude' && state('claude-weekly').mode === 'monitor'
     ? { ...config, claudeWeekly: 'monitor' } : config;
   const tune = tuneOf(key, settingsFile().all[key]);
-  return tune ? { ...local, tune } : local;
+  return { ...local, provider: key, ...(tune && { tune }) };
 }
-const weeklyMonitored = (meter, config) =>
-  (meter?.key === 'claude' && config?.claudeWeekly === 'monitor') || config?.tune?.weekly === 'monitor';
+const weeklyMonitored = (meter, config, key = meter?.key ?? config?.provider) =>
+  (key === 'claude' && config?.claudeWeekly === 'monitor') || config?.tune?.weekly === 'monitor';
 const reserveOf = (duration, config) => config?.tune?.[duration === 300 ? 'reserve-5h' : 'reserve-7d'];
 const ceilingFor = (duration, config) => {
   const reserve = reserveOf(duration, config);
@@ -1239,14 +1240,55 @@ export function policy(meter, now, calls = meter?.calls ?? 0, paidCalls = meter?
     complete: [300, 10080].every(d => windows.some(w => w.duration === d)) };
 }
 
-// P07: what a complete, successful reading lets a blind meter keep: the shared interval it set and, per window, its
-// price and the headroom it left then. A reading in any hold, on credits, or with no price in any window keeps nothing,
-// so after a limit or without a measured rate the normal holds apply.
-function reliableFrom(meter, included, config) {
-  const p = policy(meter, meter.at, included, 0, null, config);
-  if (!p.complete || p.bridge || p.rates.some(r => r.hold) || !p.rates.some(r => r.cost > 0)) return null;
-  return { at: meter.at, calls: included, rates: p.rates.map(r => ({
-    label: r.label, gap: Math.max(r.gap, r.ctrl?.openGap ?? 0), cost: r.cost, capped: r.capped, available: r.available, since: r.since })) };
+// P13: what a complete, successful reading saves for Claude and Gemini so they can continue pacing through failed
+// readings (including 429s) with no 30-minute cut-off. Saves every window's latest usage, cost, measured outside burn
+// rate, last pace gap and reset time, so a running estimate can stop 5 points before the limit and start any reset
+// block cleanly at the even pace.
+function reliableFrom(meter, included, config, startAt = null) {
+  const p = policy(meter, meter.at, included, 0, startAt, config);
+  if (p.bridge || !p.windows.length) return null;
+  const allRates = p.monitored ? [...p.rates, p.monitored] : p.rates;
+  const rates = [];
+  for (const r of allRates) {
+    const w = p.windows.find(v => labels[v.duration] === r.label);
+    if (!w) continue;
+    const burn = actualBurn(w.samples);
+    const localBurn = burn && burn.calls > 0 && r.cost > 0 ? (burn.calls * r.cost) / burn.dt : 0;
+    const extRate = Number.isFinite(w.ctrl?.extRate) ? w.ctrl.extRate
+      : (burn ? Math.max(0, burn.rate - localBurn) : 0);
+    rates.push({
+      label: r.label,
+      duration: w.duration,
+      used: Math.max(w.used, w.highWater ?? w.used),
+      gap: r.hold ? 0 : r.gap,
+      cost: r.cost,
+      extRate,
+      capped: r.capped,
+      available: r.available,
+      reset: w.reset,
+      since: w.since,
+      aim: r.aim,
+      hold: !!r.hold,
+    });
+  }
+  return rates.length ? { at: meter.at, calls: included, rates } : null;
+}
+
+// P13: when a block resets while readings are failing, record the call count at the first step of the new block
+// so steps in the new block stay exact even past the 200-entry recent-starts log.
+function rollBlindBlocks(record, now) {
+  const rel = record.reliable;
+  if (!rel?.rates?.length) return;
+  const inc = counts(record)[0];
+  for (const r of rel.rates) {
+    if (!Number.isFinite(r.reset) || now < r.reset) continue;
+    const periodMs = (r.duration ?? (r.label === '5h' ? 300 : 10080)) * 60_000;
+    const curStart = r.reset + Math.floor((now - r.reset) / periodMs) * periodMs;
+    if (r.blockStart !== curStart) {
+      r.blockStart = curStart;
+      r.blockBaseCalls = inc;
+    }
+  }
 }
 
 const counts = r => [(r.calls ?? 0) - (r.paidCalls ?? 0), r.paidCalls ?? 0];
@@ -1273,26 +1315,123 @@ function lastStart(record, bridge, config) {
 }
 const interval = (p, config) => Math.max(0, ...p.rates.map(r => gapFor(r, config)));
 
-// P07: when Claude's refresh fails (not a provider cooldown), or a window is missing or reset around a known reset,
-// starts continue at the last reliable shared interval instead of waiting for a reading. The interval still counts
-// from the last start, and never runs faster than any window the meter still knows, whose holds and pending spend
-// apply as usual. It lasts at most fallbackMs from that reading, and a window the meter no longer knows bounds it by
-// the headroom it left then: its price times every start admitted since, this one included, must fit.
+// P13: for Claude and Gemini, any failed reading (including 429/refused) carries on at the last pace with no 30-min
+// cut-off. Keeps a running estimate (last reading + our steps + measured outside use) and pauses only when within
+// 5 points of the limit (waiting for a reading or the reset). If a block resets meanwhile, starts the new block at
+// the even pace. Codex keeps strict holds because past its limit it spends paid credits.
 function fallback(record, config, at, p) {
-  const monitor = p.warnOnly;
-  const rel = record.reliable ?? (monitor ? record.reliable5h : null);
-  if (!rel || !fallbackKeys.includes(record.meter?.key) || p.bridge || record.denied || at < rel.at || at - rel.at >= fallbackMs) return null;
-  const lapsed = record.probe && !(record.probe.expires > at);
-  if (!(record.error || lapsed || !p.complete)) return null;
-  // Old reliable readings contain both rates. A weekly price alone cannot fund blind starts.
-  const rates = monitor ? rel.rates.filter(r => r.label === '5h' && r.cost > 0) : rel.rates;
-  // A reading taken while the week only warned cannot pace a week that a setting now paces.
-  if (!rates.length || (config.tune && !monitor && !rates.some(r => r.label === '7d'))) return null;
-  const provisional = Math.max(0, counts(record)[0] - rel.calls);
-  const known = new Set(p.windows.map(w => labels[w.duration] + '@' + w.since));
-  const spent = rates.find(r => !known.has(r.label + '@' + r.since) && r.cost > 0 && r.cost * (provisional + 1) > r.available);
-  return { at: rel.at, expires: rel.at + fallbackMs, gap: Math.max(...rates.map(r => gapFor(r, config))),
-    provisional, hold: spent?.label ?? null };
+  const key = record.meter?.key ?? record.key ?? config?.provider;
+  if (!fallbackKeys.includes(key) || p.bridge || record.limitReached) return null;
+  const lapsed = !!(record.probe && !(record.probe.expires > at));
+  const failed = !!(record.error || lapsed);
+  if (!failed && p.complete) return null;
+
+  const monitor = weeklyMonitored(record.meter, config, key) && config?.tune?.target === undefined
+    ? true : p.warnOnly;
+  let rel = record.reliable ?? (monitor ? record.reliable5h : null);
+  if (!rel && failed && record.meter?.windows?.length) {
+    rel = reliableFrom(record.meter, record.meter.calls ?? 0, config, startClock(key, record));
+  }
+  if (!rel && !failed) return null;
+
+  const incCalls = counts(record)[0];
+  const refresh = Math.max(at, record.nextRead ?? 0, record.probe?.expires ?? 0);
+  const coldCost = coldStepCost[key] ?? 0.25;
+
+  // Starting with nothing saved (no prior meter or reliable snapshot) when the first probe fails:
+  // pace conservatively on a 5h even pace and stop 5 points before the limit.
+  if (!rel) {
+    const startAt = record.failedSince ?? at;
+    const baseCalls = record.failedCalls ?? 0;
+    const steps = Math.max(0, incCalls - baseCalls);
+    const top = ceilingFor(300, config);
+    const periodMs = 300 * 60_000;
+    const estUsed = steps * coldCost;
+    const stopAt = Math.max(0, top - blindStopMargin);
+    const hitLimit = estUsed >= stopAt || estUsed + coldCost > stopAt + 1e-9;
+    const evenGap = Math.ceil(coldCost * periodMs / Math.max(1, top));
+    const waitGap = gapFor({ cost: coldCost, gap: evenGap, hold: false, capped: false }, config);
+    return {
+      at: startAt, gap: waitGap, provisional: steps, estUsed, primaryLabel: '5h',
+      cold: true, resetLabels: [], hold: hitLimit ? '5h' : null, holdSlot: refresh,
+    };
+  }
+
+  if (at < rel.at) return null;
+  const evals = [];
+  for (const r of rel.rates) {
+    const duration = r.duration ?? (r.label === '5h' ? 300 : 10080);
+    const periodMs = duration * 60_000;
+    const liveWin = record.meter?.windows?.find(w => w.duration === duration);
+    const reset = Number.isFinite(r.reset) ? r.reset : (liveWin?.reset ?? Infinity);
+    const top = ceilingFor(duration, config);
+    const baseUsed = Number.isFinite(r.used) ? r.used
+      : (liveWin ? Math.max(liveWin.used, liveWin.highWater ?? liveWin.used)
+        : Math.max(0, top - (r.available ?? 0) - 1));
+
+    if (r.label === '7d' && monitor) {
+      // Monitored 7d does not pace, unless the last reading itself hit 100% exhaustion before reset.
+      if (baseUsed >= 100 && (!Number.isFinite(reset) || at < reset)) {
+        evals.push({ label: '7d', top: 100, estUsed: baseUsed, waitGap: 0, hitLimit: true, didReset: false, until: reset });
+      }
+      continue;
+    }
+
+    const cost = r.cost > 0 ? r.cost : coldCost;
+    const extRate = r.extRate ?? 0;
+    const didReset = Number.isFinite(reset) && at >= reset;
+    let estUsed, waitGap, until;
+    if (didReset) {
+      const cycles = Math.floor((at - reset) / periodMs);
+      const curStart = reset + cycles * periodMs;
+      const curReset = curStart + periodMs;
+      const stepsInBlock = r.blockStart === curStart && Number.isFinite(r.blockBaseCalls)
+        ? Math.max(0, incCalls - r.blockBaseCalls)
+        : (record.starts ?? []).filter(s => s[0] >= curStart).length;
+      const elapsedInBlock = Math.max(0, at - curStart);
+      estUsed = cost * stepsInBlock + extRate * elapsedInBlock;
+      const evenRate = top / periodMs;
+      const localEvenRate = Math.max(evenRate * 0.1, evenRate - extRate);
+      const evenGap = Math.ceil(cost / localEvenRate);
+      waitGap = gapFor({ cost, gap: evenGap, hold: false, capped: false }, config);
+      until = curReset;
+    } else {
+      const freshLive = p.fresh && liveWin && usable(liveWin, at);
+      const stepsSince = freshLive ? Math.max(0, incCalls - (record.meter.calls ?? incCalls)) : Math.max(0, incCalls - rel.calls);
+      const elapsed = Math.max(0, at - (freshLive ? record.meter.at : rel.at));
+      const used0 = freshLive ? Math.max(liveWin.used, liveWin.highWater ?? liveWin.used) : baseUsed;
+      estUsed = used0 + cost * stepsSince + extRate * elapsed;
+      const evenRate = top / periodMs;
+      const fallbackGap = r.cost > 0 && Number.isFinite(r.gap) && !r.hold
+        ? r.gap : Math.ceil(cost / Math.max(evenRate * 0.1, evenRate - extRate));
+      waitGap = gapFor({ cost, gap: fallbackGap, hold: false, capped: false }, config);
+      until = reset;
+    }
+    const stopAt = Math.max(0, top - blindStopMargin);
+    const hitLimit = (!didReset && baseUsed >= top) || estUsed >= stopAt || (cost > 0 && estUsed + cost > stopAt + 1e-9);
+    evals.push({ label: r.label, top, estUsed, waitGap, hitLimit, didReset, until });
+  }
+  if (!evals.length) return null;
+
+  const held = evals.filter(e => e.hitLimit);
+  const hold = held.length ? held.map(e => e.label).join(', ') : null;
+  const holdReset = held.length ? Math.max(...held.map(e => e.until)) : Infinity;
+  const holdSlot = held.length
+    ? (refresh > at ? Math.min(refresh, holdReset) : (Number.isFinite(holdReset) && holdReset > at ? holdReset : at))
+    : refresh;
+  const primary = (held.length ? held : evals).reduce((a, b) =>
+    (b.estUsed / Math.max(1, b.top)) > (a.estUsed / Math.max(1, a.top)) ? b : a);
+  return {
+    at: rel.at,
+    gap: Math.max(0, ...evals.map(e => e.waitGap)),
+    provisional: Math.max(0, incCalls - rel.calls),
+    estUsed: primary.estUsed,
+    primaryLabel: primary.label,
+    cold: false,
+    resetLabels: evals.filter(e => e.didReset).map(e => e.label),
+    hold,
+    holdSlot,
+  };
 }
 
 // Only actual releases advance the ledger. A long deferral quotes the first
@@ -1301,7 +1440,10 @@ export function reserve(record, config, at, ahead = 0) {
   const p = budget(record, at, config);
   const { limiting, rates, bridge } = p;
   const fb = fallback(record, config, at, p);
-  const gap = Math.max(interval(p, config), fb?.gap ?? 0);
+  const knownGap = fb
+    ? Math.max(0, ...rates.filter(r => !r.capped).map(r => gapFor(r, config)))
+    : interval(p, config);
+  const gap = Math.max(knownGap, fb?.gap ?? 0);
   const holds = rates.filter(r => r.hold);
   const refresh = Math.max(at, record.nextRead ?? 0, record.probe?.expires ?? 0);
   if (holds.length) {
@@ -1312,19 +1454,27 @@ export function reserve(record, config, at, ahead = 0) {
   const starter = record.meter?.bootstrap && !record.denied &&
     (record.calls ?? 0) === record.meter.calls + record.meter.paidCalls;
   if (record.probe?.expires > at || (!fb && (!p.fresh || (!p.complete && !starter) || record.probe || record.error))) {
-    const reason = record.error && !fb ? 'meter refresh failed' : record.probe?.expires > at ? 'meter refreshing' : record.probe ? 'interrupted probe' :
-      !p.fresh ? 'missing/stale meter' : 'window missing or reset';
-    return { gap, slot: refresh, reason, blocked: true, bridge, fallback: fb };
+    const reason = record.limitReached ? 'provider limit reached' : record.error && !fb ? 'meter refresh failed'
+      : record.probe?.expires > at ? 'meter refreshing' : record.probe ? 'interrupted probe'
+      : !p.fresh ? 'missing/stale meter' : 'window missing or reset';
+    return { gap, slot: record.limitReached?.until ?? refresh, reason, blocked: true, bridge, fallback: fb };
   }
-  if (fb?.hold) return { gap, slot: refresh, reason: 'fallback headroom spent in ' + fb.hold, blocked: true, bridge, fallback: fb };
+  if (fb?.hold) {
+    return {
+      gap, slot: fb.holdSlot,
+      reason: 'fallback estimate within ' + blindStopMargin + ' points of ' + fb.hold + ' limit',
+      blocked: true, bridge, fallback: fb,
+    };
+  }
   const last = lastStart(record, bridge, config);
   // Keep debt from the last admission even if a later sample is flatter.
   // Retire each constraint independently on reset or a billing mode switch.
   const previous = sameMode(record, p) ? (record.due ?? []).filter(d => d.until > at) : [];
   // Anchor the interval to the reading or admission, not a repeatedly
   // shrinking time-to-reset at each retry. Each queued start still rechecks.
-  const anchored = budget(record, Math.max(last ?? 0, record.meter.at), config);
-  const due = anchored.rates.map(r => {
+  const anchored = record.meter ? budget(record, Math.max(last ?? 0, record.meter.at), config) : { rates: [] };
+  const dueRates = fb ? anchored.rates.filter(r => !r.capped) : anchored.rates;
+  const due = dueRates.map(r => {
     // Debt belongs to the window instance it was taken in; a renewed window starts without it.
     const prev = previous.find(d => d.label === r.label &&
       (d.since != null ? d.since === r.since : Math.abs(d.until - r.until) <= 30_000));
@@ -1347,9 +1497,10 @@ export function reserve(record, config, at, ahead = 0) {
   const bank = record.allowance;
   const banked = !fb && !!bank && ahead === 0 && bank.bridge === !!bridge && at < bank.at + bank.gap &&
     (!bank.shortOnly || p.warnOnly) && slot > at && !(floorMs(config) && last != null && at < last + floorMs(config));
+  const fbMins = fb ? Math.max(0, Math.round((at - fb.at) / 60_000)) : 0;
   return { gap, slot: banked ? at : slot, due, banked, reason: banked ? 'banked consecutive start'
-    : fb ? 'fallback: the shared interval from the reading at ' + stamp(fb.at) : starter
-    ? 'one reset starter' : limiting.label + (limiting.aim && limiting.cost ? ' target' : limiting.cost ? ' average'
+    : fb ? 'fallback: no reading for ' + fbMins + ' min, continuing at the last pace, estimated ' + fb.estUsed.toFixed(1) + '%'
+    : starter ? 'one reset starter' : limiting.label + (limiting.aim && limiting.cost ? ' target' : limiting.cost ? ' average'
       : limiting.capped ? ' unconfirmed starts' : ' warming up'),
     bridge, fallback: fb };
 }
@@ -1416,6 +1567,10 @@ export function admit(record, config, now, token, stop = now + hookBudgetMs) {
       if (w?.ctrl) w.ctrl.lastGap = r.gap;
     }
   }
+  if (!record.reliable && record.error && record.meter?.windows?.length && fallbackKeys.includes(record.meter.key)) {
+    record.reliable = reliableFrom(record.meter, record.meter.calls ?? 0, config, startClock(record.meter.key, record));
+  }
+  rollBlindBlocks(record, now);
   record.calls = (record.calls ?? 0) + 1;
   record.starts = [...(record.starts ?? []), [now, workerTag]].slice(-startsCap);
   if (bridge) record.paidCalls = (record.paidCalls ?? 0) + 1;
@@ -1466,6 +1621,10 @@ function countBatchDefer(record, config, now, result, tag) {
       };
     });
   }
+  if (!record.reliable && record.error && record.meter?.windows?.length && fallbackKeys.includes(record.meter.key)) {
+    record.reliable = reliableFrom(record.meter, record.meter.calls ?? 0, config, startClock(record.meter.key, record));
+  }
+  rollBlindBlocks(record, now);
   record.calls = (record.calls ?? 0) + 1;
   record.starts = [...(record.starts ?? []), [now, tag || workerTag]].slice(-startsCap);
   if (bridge) record.paidCalls = (record.paidCalls ?? 0) + 1;
@@ -1597,6 +1756,7 @@ export function settle(key, record, token, now, raw, error, config) {
   const lease = record.probe;
   if (lease?.token !== token) return false;
   delete record.probe;
+  record.key = key;
   let next;
   if (raw && now < lease.expires && lease.at >= (record.meter?.at ?? 0)) {
     next = snapshot(key, raw, record.meter ?? {}, lease.at, ...lease.counts, startClock(key, record),
@@ -1609,21 +1769,31 @@ export function settle(key, record, token, now, raw, error, config) {
     record.nextRead = now + refreshMs;
     delete record.failures;
     delete record.error;
-    // P07: a complete reading replaces the reliable interval (or clears it, after a limit); a partial one keeps it.
+    delete record.failedSince;
+    delete record.failedCalls;
+    delete record.limitReached;
+    // P13: save every window's baseline on a complete reading for Claude and Gemini. A partial bootstrap keeps the
+    // previous baseline so reset blocks and running estimates stay continuous.
     if (fallbackKeys.includes(key) && !next.bootstrap) {
       const tuned = config?.tune && { tune: config.tune };
-      record.reliable = reliableFrom(next, lease.counts[0], tuned || undefined);
-      // A local weekly hold can invalidate the combined cache while 5h is still reliable.
-      // Keep that evidence separate: rollback must never use it for both windows.
+      record.reliable = reliableFrom(next, lease.counts[0], tuned || undefined, startClock(key, record));
       delete record.reliable5h;
-      if (key === 'claude' && !record.reliable) {
-        const short = reliableFrom(next, lease.counts[0], { ...tuned, claudeWeekly: 'monitor' });
-        if (short) record.reliable5h = short;
-      }
       delete record.denied;
     }
   } else {
-    if (fallbackKeys.includes(key) && (error?.denied || Number.isFinite(error?.until))) record.denied = error.denied ?? true;
+    if (fallbackKeys.includes(key)) {
+      if (error?.limitReached) {
+        record.limitReached = { at: now, until: Number.isFinite(error.until) ? error.until : now + refreshMs };
+      }
+      if (error?.denied || Number.isFinite(error?.until)) record.denied = error.denied ?? true;
+      if (!record.reliable && record.meter?.windows?.length) {
+        record.reliable = reliableFrom(record.meter, record.meter.calls ?? 0, config, startClock(key, record));
+      }
+      if (record.failedSince == null) {
+        record.failedSince = now;
+        record.failedCalls = counts(record)[0];
+      }
+    }
     record.failures = Math.min(5, (record.failures ?? 0) + 1);
     const backoff = Math.min(60 * 60_000, refreshMs * 2 ** (record.failures - 1));
     record.nextRead = Math.max(now + backoff, Number.isFinite(error?.until) ? error.until : 0);
@@ -1801,7 +1971,10 @@ function describeSettings(key, config) {
 // P12 / P13: the delay in force now and what sets it.
 function describeDelay(p, next, config) {
   if (next.blocked) return 'Delay now: on hold (' + next.reason + ')';
-  if (!p.rates.length) return 'Delay now: none (no window to pace)';
+  if (!p.rates.length) {
+    if (next.fallback) return 'Delay now: ' + seconds(next.gap) + ', set by the last pace (fallback)';
+    return 'Delay now: none (no window to pace)';
+  }
   const top = p.rates.reduce((a, b) => b.gap > a.gap ? b : a);
   if (next.gap === 0) {
     const behind = p.rates.filter(r => !r.hold && r.pace?.slack >= 1).sort((a, b) => b.pace.slack - a.pace.slack)[0];
@@ -1811,8 +1984,8 @@ function describeDelay(p, next, config) {
     return 'Delay now: 0.000s (no wait), set by the ' + rateName(top);
   }
   const cap = config.tune?.['max-delay'];
-  const by = next.fallback && next.fallback.gap > Math.max(...p.rates.map(r => gapFor(r, config)))
-    ? 'the last full reading (fallback)'
+  const by = next.fallback && next.fallback.gap >= Math.max(0, ...p.rates.filter(r => !r.capped).map(r => gapFor(r, config)))
+    ? 'the last pace (fallback)'
     : cap && top.gap > next.gap ? 'the longest-delay setting (' + rateName(top) + ' alone asks ' + seconds(top.gap) + ')'
     : floorMs(config) && next.gap === floorMs(config) && top.gap < next.gap ? 'the shortest-delay setting'
     : config.seconds && next.gap === config.seconds * 1000 && top.gap < next.gap ? 'the fixed ' + config.seconds + 's switch'
@@ -1843,13 +2016,23 @@ function report(key, record, config, minutes) {
   console.log(describeDelay(p, next, config));
   const meter = record.meter;
   if (record.defer && record.id === config.id) console.log('Last defer: ' + stamp(record.defer.at) + ' — ' + record.defer.reason);
-  if (record.error) console.log('Usage refresh failed; consecutive failures: ' + (record.failures ?? 1));
+  if (record.error) console.log('Usage refresh failed; consecutive failures: ' + (record.failures ?? 1) +
+    (record.denied && record.denied !== true ? ' (HTTP ' + record.denied + ')' : ''));
   const fb = next.fallback;
-  if (fb) console.log('Fallback: keeping the shared gap ' + seconds(fb.gap) + ' from the full reading at ' + stamp(fb.at) +
-    ' (' + Math.round((now - fb.at) / 60000) + ' min old); ' + fb.provisional + ' starts since; expires ' + stamp(fb.expires) +
-    (fb.hold ? '; HOLD: the headroom ' + fb.hold + ' had then is spent' : ''));
-  else if (record.denied) console.log('Fallback off: the provider refused the usage request' +
-    (record.denied === true ? '' : ' (HTTP ' + record.denied + ')') + '; normal holds until a full reading');
+  if (fb) {
+    const mins = Math.max(0, Math.round((now - fb.at) / 60_000));
+    const est = fb.estUsed.toFixed(1) + '%';
+    if (fb.hold) {
+      console.log('Fallback: no reading for ' + mins + ' min, paused within ' + blindStopMargin +
+        ' points of ' + fb.hold + ' limit, estimated ' + est + ' (waiting for a reading or reset)');
+    } else {
+      const note = fb.cold ? ' (starting without a saved reading)' : fb.resetLabels?.length
+        ? ' (new ' + fb.resetLabels.join('/') + ' block at even pace)' : '';
+      console.log('Fallback: no reading for ' + mins + ' min, continuing at the last pace, estimated ' + est + note);
+    }
+  } else if (record.limitReached) {
+    console.log('Provider limit reached at ' + stamp(record.limitReached.at) + '; normal holds until a full reading.');
+  }
   if (record.nextRead > now) console.log('Next provider read no earlier than ' + stamp(record.nextRead));
   if (meter) console.log('Sample ' + stamp(meter.at) + (p.fresh ? '' : ' · stale') +
     (bridge ? ' · Codex credit bridge' : ' · included'));
