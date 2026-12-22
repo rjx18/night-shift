@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Take turns on the graphics card: gpu-turn COMMAND [ARGS...]. One holder per computer, waits up to 30 minutes.
+[ $# -gt 0 ] || { echo "Usage: gpu-turn COMMAND [ARGS...]" >&2; exit 2; }
+lock=${NIGHT_SHIFT_GPU_LOCK:-/tmp/night-shift-gpu.lock}
+exec 9>>"$lock" || { echo "Cannot open the lock file $lock." >&2; exit 1; }
+if ! flock -w "${NIGHT_SHIFT_GPU_WAIT:-1800}" 9; then
+  echo "Waited for the graphics card and never got a turn. Tell the director; do not run anyway." >&2
+  exit 75
+fi
+"$@"

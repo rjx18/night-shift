@@ -1,0 +1,17 @@
+{
+  "name": "night-shift",
+  "version": "0.1.0",
+  "description": "Self-installable multi-provider quota pacing and overnight agent tooling for Claude Code, Codex, and Gemini/Antigravity.",
+  "type": "module",
+  "bin": {
+    "night-shift": "./bin/night-shift.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "hygiene": "node scripts/check-hygiene.mjs",
+    "sim": "node scripts/sim-two-computers.mjs"
+  }
+}
