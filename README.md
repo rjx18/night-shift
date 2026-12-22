@@ -23,8 +23,11 @@ Night Shift installs a lightweight `PreToolUse` hook into your project. Before a
 - **Director and worker rules** (`prompts/`). One queue, no fixed roles, handbacks, reviews, no approval gates.
   Written for Codor.
 
-`install.sh` installs any of them: pick the parts when it asks. Part names are `pacing`, `telegram`, `director`
-and `prompts`. See also [The other parts](#the-other-parts).
+- **Approve-all hook** (`tools/approve-all.mjs`). Lets unattended Claude Code agents run any command without asking.
+  Off unless you name it. Works by itself. Linux, Ubuntu under Windows, macOS. See [Approve-all](#approve-all).
+
+`install.sh` installs any of them: pick the parts when it asks. Part names are `pacing`, `telegram`, `director`,
+`prompts` and `approvals`. See also [The other parts](#the-other-parts).
 
 ## Requirements
 
@@ -157,6 +160,27 @@ services without saying so (it did on the laptop this was tested on), so do not 
 The install writes `.night-shift/prompts/director.md` and `worker.md` with your names filled in. Tell each agent to
 read its file. Your own `CLAUDE.md` is left alone.
 
+### Approve-all
+
+Even with permissions bypassed, Claude Code still stops to ask about some commands, and an agent working overnight
+then waits for you until morning. This hook answers those cards with "allow".
+
+**It lets agents run any command without asking you. Use it only on your own computer, in a project you trust.**
+
+```sh
+cd /path/to/your-project
+/path/to/night-shift/install.sh --yes --parts approvals            # turn it on for this folder
+/path/to/night-shift/install.sh uninstall --parts approvals        # turn it off again
+```
+
+- **What it approves:** every permission card in Claude Code sessions that belong to this folder and were started with
+  permissions bypassed (`claude --dangerously-skip-permissions`, or an agent set up that way).
+- **What still comes to you:** questions, plan approvals, every card in a session with normal permissions, and every
+  card in any other folder. Your `deny` rules still hold.
+- **Where it lives:** `.claude/settings.local.json` and `.night-shift/approve-all.mjs`, both kept out of git, so nobody
+  else who uses the project gets it.
+- Codex and Gemini have their own approval settings; this doesn't change them.
+
 ### Without systemd, and on Windows
 
 Where systemd is off, run `.night-shift/start.sh` after each restart to start the bridge and the hourly check; the
@@ -183,7 +207,7 @@ Because each computer keeps only local pacing state (no shared coordinator serve
 - **No cross-machine lock.** Two computers sharing one account do not talk to each other; synchronized probes near the ceiling can drift ~0.5–1.0 points past the reserve, and an unpriced new machine joining late on heavy turns can overrun 100% (see above).
 - **Cannot stop unhooked usage.** Web chats, mobile apps, or other folders without the hook still spend your account quota. Night Shift detects that external usage on its next 5-minute refresh and slows hooked agents down, but it cannot block tools outside its hooks.
 - **Cannot override provider limits.** Real usage limits reported by the provider always hold until reset. When a usage probe fails or returns `401`/`403`/`429`, Night Shift backs off probing (respecting `Retry-After`); Claude and Gemini continue at their last pace using a running estimate and pause 5 points before the limit, while Codex pauses immediately on failed reads to protect paid credits.
-- **Cannot grant extra permissions.** The hook only waits or denies (`PACING DEFER`); it never auto-approves tool permissions.
+- **Pacing cannot grant extra permissions.** The pacing hook only waits or denies (`PACING DEFER`). Only the separate [approve-all part](#approve-all) approves anything, and only if you install it.
 - **Cannot auto-trust Codex hooks.** Codex requires you to approve `.codex/hooks.json` once via `/hooks`.
 
 ## Development & checks

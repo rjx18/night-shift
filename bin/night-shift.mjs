@@ -41,13 +41,14 @@ function usage() {
 
 Usage:
   night-shift install [options]     Install Night Shift into the current project (or --project DIR)
-  night-shift uninstall [options]   Uninstall parts, restore backed-up files, and clean up
+  night-shift uninstall [options]   Uninstall everything, restore backed-up files, and clean up
+                                    (--parts approvals turns off only the approve-all hook)
   night-shift check [options]       Check what works and what is missing in plain words
   night-shift pace [args...]        Run the project's pacing command (status, on auto, off, set ...)
 
 Install options:
   --project DIR            Target project folder (default: current directory)
-  --parts LIST             Comma-separated: pacing,telegram,director,prompts (default: pacing)
+  --parts LIST             Comma-separated: pacing,telegram,director,prompts,approvals (default: pacing)
   --providers LIST         Comma-separated: claude,codex,gemini (default: all three)
   --project-name NAME      Short project slug for shared settings (default: folder name)
   --channel NAME           Codor channel name (also exempts status posts from pacing)
@@ -182,12 +183,13 @@ async function main() {
 
   if (cmd === 'uninstall') {
     const projectDir = resolve(flags.project ?? process.cwd());
-    const result = uninstallProject({ projectDir });
+    const parts = typeof flags.parts === 'string' ? flags.parts.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const result = uninstallProject({ projectDir, parts });
     if (!result.removed) {
       console.log(result.message);
       return;
     }
-    console.log(`Uninstalled Night Shift from ${result.projectDir}:`);
+    console.log(parts ? `Removed ${parts.join(', ')} from ${result.projectDir}:` : `Uninstalled Night Shift from ${result.projectDir}:`);
     for (const pr of result.partResults) {
       if (pr.output) console.log(`  [${pr.part}] ${pr.output.replace(/\n/g, ' | ')}`);
     }
