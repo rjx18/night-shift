@@ -35,6 +35,9 @@ test('hygiene detector catches tokens, emails, local home paths, chat IDs, ULIDs
 
   // Reserved RFC 2606 placeholder emails stay allowed
   assert.equal(scanText('night-shift@users.noreply.invalid', 'f').length, 0);
+  // Claude Code's commit signature is allowed, other addresses at the same domain are not
+  assert.equal(scanText('Co-Authored-By: Claude <noreply' + '@anthropic.com>', 'f').length, 0);
+  assert.equal(scanText('someone' + '@anthropic.com', 'f').length, 1);
 
   // Forbidden file types and live state files
   assert.ok(scanPath('messages.db').some(x => x.rule === 'forbidden-file-type'));

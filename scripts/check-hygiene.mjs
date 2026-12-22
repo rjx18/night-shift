@@ -6,6 +6,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Claude Code signs commits it helped with using this public no-reply address. It belongs to no person.
+const ALLOWED_EMAILS = new Set(['noreply@anthropic.com']);
 const ALLOWED_EMAIL_DOMAINS = new Set([
   'users.noreply.invalid',
   'example.com',
@@ -80,7 +82,7 @@ export function scanText(text, target, extraPatterns = []) {
     let em;
     while ((em = EMAIL_RE.exec(line)) !== null) {
       const domain = em[1].toLowerCase();
-      if (!ALLOWED_EMAIL_DOMAINS.has(domain)) {
+      if (!ALLOWED_EMAIL_DOMAINS.has(domain) && !ALLOWED_EMAILS.has(em[0].toLowerCase())) {
         findings.push({ rule: 'email-address', target: loc, match: em[0] });
       }
     }
