@@ -142,6 +142,9 @@ under the project's `artifacts/`). `.night-shift/telegram status` shows the queu
 
 Uninstalling removes the saved token, the chat link and the message queue.
 
+The service also asks systemd to keep the rest of your home folder read-only. Ubuntu can skip that for user
+services without saying so (it did on the laptop this was tested on), so do not count on it as protection.
+
 ### Director tools
 
 - The hourly check posts one short reminder that mentions the director.

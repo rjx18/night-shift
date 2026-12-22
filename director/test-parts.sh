@@ -49,9 +49,13 @@ grep -q 'post --channel demo-channel @lead \[automated hourly director check' "$
 run bash -c "'$P/.night-shift/gpu-turn' sleep 4" & sleep 1
 EXTRA=NIGHT_SHIFT_GPU_WAIT=1 expect 75 "a second graphics run waits, then gives up without running" run "$P/.night-shift/gpu-turn" touch "$T/ran"
 wait; [ ! -e "$T/ran" ] && pass "and its command never ran" || no "it ran anyway"
+# what real systemd writes for a persistent timer, and leaves behind unless the uninstall removes it
+mkdir -p "$H/.local/share/systemd/timers"
+: >"$H/.local/share/systemd/timers/stamp-night-shift-hourly-demo.timer"
 for part in prompts telegram director; do expect 0 "$part uninstalls" run bash "$R/$part/uninstall.sh" "$P"; done
 files >"$T/after"
 cmp -s "$T/before" "$T/after" && pass "uninstall leaves the files as they were" || { no "files left behind"; diff "$T/before" "$T/after"; }
+[ ! -e "$P/artifacts" ] && pass "and no folder of its own in the project" || no "a folder was left in the project"
 
 echo "--- without systemd"
 export EXTRA=NIGHT_SHIFT_NO_SYSTEMD=1

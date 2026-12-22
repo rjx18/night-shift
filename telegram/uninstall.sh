@@ -5,7 +5,10 @@ unit="night-shift-telegram-$NAME.service"
 if [ -f "$UNITS/$unit" ]; then
   if has_systemd; then systemctl --user disable --now "$unit" >/dev/null 2>&1 || true; fi
   rm -f "$UNITS/$unit"
-  if has_systemd; then systemctl --user daemon-reload; fi
+  if has_systemd; then
+    systemctl --user daemon-reload
+    systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true
+  fi
 fi
 stop_service telegram
 rm -f "$SHARE/telegram/bridge.py" "$PROJECT/.night-shift/telegram" "$PRIVATE/telegram.json" "$PRIVATE/chat" "$PRIVATE/pair"

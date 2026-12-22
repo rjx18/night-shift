@@ -6,7 +6,7 @@ ignore_settings
 find_codor || fail "Codor is missing, and the Telegram bridge needs it. Install Codor, then run this again."
 /usr/bin/python3 -I -c 'import requests' 2>/dev/null ||
   fail "Python's requests library is missing: run 'sudo apt install python3-requests', then run this again."
-mkdir -p "$PRIVATE" "$STATE/telegram" "$PROJECT/artifacts"
+mkdir -p "$PRIVATE" "$STATE/telegram"
 chmod 700 "$HOME/.config/night-shift" "$PRIVATE" "$STATE" "$STATE/telegram"
 fresh=0
 if put "$SHARE/telegram/bridge.py" 700 <"$REPO/telegram/bridge.py"; then fresh=1; fi
