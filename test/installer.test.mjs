@@ -124,12 +124,15 @@ test('existing hooks in Claude, Codex, and Gemini survive install, second run, a
   const r1 = installProject({ projectDir: project, parts: ['pacing'], env });
   assert.equal(r1.changed, true);
 
-  // Verify ALL existing hooks & settings survived alongside our hooks
+  // Verify ALL existing hooks & settings survived alongside our hooks (PreToolUse + PostToolBatch)
   const claudeMerged = JSON.parse(readFileSync(claudeFile, 'utf8'));
   assert.equal(claudeMerged.model, 'sonnet');
   assert.equal(claudeMerged.hooks.PreToolUse.length, 2);
   assert.equal(claudeMerged.hooks.PreToolUse[0].hooks[0].command, 'echo keep-claude-pre');
   assert.match(claudeMerged.hooks.PreToolUse[1].hooks[0].command, /production-pace\.mjs.*hook claude 900/);
+  assert.equal(claudeMerged.hooks.PostToolBatch.length, 1);
+  assert.equal(claudeMerged.hooks.PostToolBatch[0].matcher, undefined, 'PostToolBatch must not have a matcher');
+  assert.match(claudeMerged.hooks.PostToolBatch[0].hooks[0].command, /production-pace\.mjs.*hook claude 900/);
   assert.equal(claudeMerged.hooks.PostToolUse[0].hooks[0].command, 'echo keep-claude-post');
 
   const codexMerged = JSON.parse(readFileSync(codexFile, 'utf8'));
@@ -180,6 +183,54 @@ test('uninstall preserves new hooks added by the user AFTER install', t => {
   assert.equal(un.removed, true);
   const remaining = JSON.parse(readFileSync(claudeFile, 'utf8'));
   assert.deepEqual(remaining.hooks.PreToolUse.map(h => h.hooks[0].command), ['echo before', 'echo after']);
+  assert.equal(remaining.hooks.PostToolBatch, undefined, 'PostToolBatch must be removed on uninstall');
+});
+
+test('existing pre-P13 install upgrades cleanly on re-running install.sh, adding PostToolBatch without losing backups', t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'ns-upgrade-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const home = join(scratch, 'home');
+  const project = join(scratch, 'old-install-proj');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(project, '.claude'), { recursive: true });
+  execFileSync('git', ['init', '-q', project]);
+
+  const claudeFile = join(project, '.claude', 'settings.json');
+  const origUserClaude = Buffer.from(
+    '{\n  "hooks": {\n    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo user-hook" }] }]\n  }\n}\n',
+    'utf8',
+  );
+  writeFileSync(claudeFile, origUserClaude);
+
+  const env = makeEnv(home);
+  // First install creates backups and manifest.
+  installProject({ projectDir: project, parts: ['pacing'], providers: ['claude'], env });
+
+  // Simulate an older pre-P13 install where .claude/settings.json only had PreToolUse (no PostToolBatch)
+  // and tools/production-pace.mjs was an older copy.
+  const preP13 = JSON.parse(readFileSync(claudeFile, 'utf8'));
+  delete preP13.hooks.PostToolBatch;
+  writeFileSync(claudeFile, JSON.stringify(preP13, null, 2) + '\n');
+  writeFileSync(join(project, 'tools', 'production-pace.mjs'), '// older pacer\n');
+
+  // Check detects the missing PostToolBatch hook before upgrade
+  const beforeCheck = checkProject({ projectDir: project, parts: ['pacing'], providers: ['claude'], env });
+  assert.equal(beforeCheck.ok, false);
+
+  // Re-running install.sh upgrades both tools/production-pace.mjs and .claude/settings.json cleanly!
+  const upOut = execFileSync(INSTALL_SH, ['--yes', '--providers', 'claude'], { cwd: project, env, encoding: 'utf8' });
+  assert.match(upOut, /Result: ready\./);
+  const upgraded = JSON.parse(readFileSync(claudeFile, 'utf8'));
+  assert.equal(upgraded.hooks.PreToolUse.length, 2);
+  assert.equal(upgraded.hooks.PostToolBatch.length, 1);
+  assert.equal(upgraded.hooks.PostToolBatch[0].matcher, undefined);
+  assert.match(readFileSync(join(project, 'tools', 'production-pace.mjs'), 'utf8'), /admitStep/);
+
+  // Uninstall still restores the original pre-install user settings byte-for-byte!
+  const un = uninstallProject({ projectDir: project, env });
+  assert.equal(un.removed, true);
+  assert.deepEqual(readFileSync(claudeFile), origUserClaude);
 });
 
 test('check command reports plain-English status across WSL (no systemd), macOS, missing Codor, and non-git projects', t => {

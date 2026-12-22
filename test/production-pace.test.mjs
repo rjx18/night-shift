@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { installProject } from '../lib/installer.mjs';
-import { waitForSlot, isControl, turnBudget, snapshot, policy, admit, claim, settle, schedule, creditForecast, assignmentHint, claudeWindows, response, control, reserve, claudeFetcher, setting , monthEndFor, probeClaudeLimits, withLock, resolveStateDir } from '../tools/production-pace.mjs';
+import { waitForSlot, isControl, turnBudget, snapshot, policy, admit, admitStep, claim, settle, schedule, creditForecast, assignmentHint, claudeWindows, response, control, reserve, claudeFetcher, setting , monthEndFor, probeClaudeLimits, withLock, resolveStateDir, actualBurn, paceTargetRate, migrateToStep } from '../tools/production-pace.mjs';
 
 test('only a missing Claude weekly timestamp uses Saturday at 00:00 UTC', () => {
   const sat = Date.parse('2026-12-19T08:00:00+08:00');
@@ -2261,4 +2261,170 @@ test('resolveStateDir falls back to .night-shift/pace outside a git repository',
   const dir = mkdtempSync(join(tmpdir(), 'pace-nongit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.equal(resolveStateDir(dir), join(dir, '.night-shift', 'pace'));
+});
+
+
+// ---------------------------------------------------------------- P13: closed-loop pace & per-step batching
+test('P13: closed-loop feedback compares 15-20 min meter burn vs needed rate and adjusts wait smoothly', () => {
+  const start = sgt('2026-12-22T14:00:00');
+  const reset = start + 5 * hour;
+  const weekReset = start + 5 * 24 * hour;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const raw = u5 => ({ windows: [{ duration: 300, used: u5, reset }, { duration: 10080, used: 40, reset: weekReset }] });
+  const rec = { id: auto.id, calls: 100, paidCalls: 0, nextRead: 0, starts: [] };
+  const probe = (t, u5) => {
+    rec.nextRead = 0;
+    assert.ok(claim(rec, t, 'p' + t));
+    assert.ok(settle('claude', rec, 'p' + t, t + 100, raw(u5), undefined, cfg));
+  };
+  probe(start, 0);
+  rec.calls = 125; probe(start + 5 * 60_000, 1);
+  rec.calls = 150; probe(start + 10 * 60_000, 2);
+  rec.calls = 175; probe(start + 15 * 60_000, 3);
+  const gap15 = schedule(rec, cfg, start + 15 * 60_000 + 200).gap;
+  rec.calls = 200; probe(start + 20 * 60_000, 4);
+  const gap20 = schedule(rec, cfg, start + 20 * 60_000 + 200).gap;
+  assert.ok(gap20 < gap15, `expected wait to shorten when burning too slowly (${gap20} vs ${gap15})`);
+
+  rec.calls = 225; probe(start + 25 * 60_000, 7);
+  rec.calls = 250; probe(start + 30 * 60_000, 10);
+  rec.calls = 275; probe(start + 35 * 60_000, 13);
+  const gap35 = schedule(rec, cfg, start + 35 * 60_000 + 200).gap;
+  assert.ok(gap35 > gap20, `expected wait to lengthen when meter burns too fast (${gap35} vs ${gap20})`);
+  const burn = actualBurn(rec.meter.windows[0].samples);
+  assert.ok(burn && burn.used >= 9 && burn.dt >= 14.5 * 60_000);
+});
+
+test('P13: last 5 points never spend faster than even pace, and behind/ahead includes estimated pending spend', () => {
+  const start = sgt('2026-12-22T14:00:00');
+  const reset = start + 5 * hour;
+  const win = { duration: 300, used: 95, highWater: 95, reset, since: start };
+  const now = reset - 9 * 60_000;
+  const tr = paceTargetRate(win, now, 95.5, 100, undefined);
+  assert.equal(tr.finalGuard, true);
+  assert.ok(tr.desiredRate <= tr.evenRate + 1e-12);
+
+  const mid = start + 2 * hour;
+  const wMid = {
+    duration: 300, used: 38, highWater: 38, reset, since: start,
+    ticks: [{ at: mid - 15 * 60_000, calls: 100, used: 35 }, { at: mid - 10 * 60_000, calls: 120, used: 36 },
+      { at: mid - 5 * 60_000, calls: 140, used: 37 }, { at: mid, calls: 160, used: 38 }],
+    samples: [{ at: mid - 15 * 60_000, calls: 100, used: 35 }, { at: mid, calls: 160, used: 38 }],
+    estimate: { v: 2, cost: 0.05, through: 160, count: 60, spent: 3, priorCount: 0, priorSpent: 0, unbilled: 0, rawRef: 38, drop: null, flats: [], lastAt: mid },
+    ctrl: { gap: 7000, desiredRate: 20 / hour, actualRate: 20 / hour, extRate: 10 / hour, at: mid },
+  };
+  const m = { key: 'claude', at: mid, calls: 160, paidCalls: 0, windows: [wMid, { duration: 10080, used: 40, highWater: 40, reset: start + 5 * 24 * hour, since: start - hour, ticks: [], samples: [] }] };
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const p = policy(m, mid + 3 * 60_000, 180, 0, null, cfg);
+  const r5 = p.rates.find(r => r.label === '5h');
+  assert.ok(Math.abs(r5.pace.estUsed - 39.5) < 0.05, String(r5.pace.estUsed));
+});
+
+test('P13: two agents falling behind hit 0 wait and status prints plain-English warning', t => {
+  const { run, write } = p12Repo(t);
+  const now = Date.now();
+  const start = now - 2 * hour;
+  const reset = start + 5 * hour;
+  const weekReset = now + 4 * 24 * hour;
+  const cfg = { id: auto.id, auto: true, claudeWeekly: 'monitor', tune: { 'reserve-5h': 0 } };
+  const raw = u5 => ({ windows: [{ duration: 300, used: u5, reset }, { duration: 10080, used: 40, reset: weekReset }] });
+  const rec = { id: auto.id, calls: 100, paidCalls: 0, nextRead: 0, starts: [[now - 60_000, 'a1'], [now - 30_000, 'a2']] };
+  const probe = (at, u5) => {
+    rec.nextRead = 0;
+    assert.ok(claim(rec, at, 'p' + at));
+    assert.ok(settle('claude', rec, 'p' + at, at + 100, raw(u5), undefined, cfg));
+  };
+  probe(now - 40 * 60_000, 12);
+  rec.calls = 120; probe(now - 35 * 60_000, 13);
+  rec.calls = 140; probe(now - 30 * 60_000, 14);
+  rec.calls = 160; probe(now - 25 * 60_000, 14);
+  rec.calls = 180; probe(now - 20 * 60_000, 14);
+  rec.calls = 200; probe(now - 15 * 60_000, 15);
+  rec.calls = 220; probe(now - 10 * 60_000, 15);
+  rec.calls = 240; probe(now - 5 * 60_000, 15);
+  rec.calls = 260; probe(now - 1000, 15);
+  assert.equal(schedule(rec, cfg, now).gap, 0);
+  write('switch', auto);
+  write('claude-weekly', { mode: 'monitor' });
+  write('settings', { claude: { 'reserve-5h': 0 } });
+  write('claude', rec);
+  const { code, out } = run('status');
+  assert.equal(code, 0, out);
+  assert.match(out, /Delay now: no wait, still \d+\.\d points behind: needs more agents working/);
+});
+
+test('P13: PostToolBatch counts and waits once per group and never blocks; PreToolUse stays limit-only gate', () => {
+  const pool = traffic('claude', 10_000);
+  pool.calls = 10;
+  const t1 = t0 + 20_000;
+  const p1 = admitStep(pool, auto, t1, 'pre1', t1 + 60_000, { event: 'PreToolUse', tag: 'sessA', provider: 'claude', toolUseId: 'tu1' });
+  const p2 = admitStep(pool, auto, t1 + 50, 'pre2', t1 + 60_000, { event: 'PreToolUse', tag: 'sessA', provider: 'claude', toolUseId: 'tu2' });
+  const p3 = admitStep(pool, auto, t1 + 100, 'pre3', t1 + 60_000, { event: 'PreToolUse', tag: 'sessA', provider: 'claude', toolUseId: 'tu3' });
+  assert.deepEqual([p1.action, p2.action, p3.action], ['start', 'start', 'start']);
+  assert.equal(pool.calls, 11);
+  const b1 = admitStep(pool, auto, t1 + 500, 'batch1', t1 + 60_000, {
+    event: 'PostToolBatch', tag: 'sessA', provider: 'claude', toolIds: ['tu1', 'tu2', 'tu3'], batchSize: 3,
+  });
+  assert.equal(b1.action, 'start');
+  assert.equal(b1.grouped, true);
+  assert.equal(pool.calls, 11);
+
+  const t2 = t1 + 3000;
+  const ids = Array.from({ length: 10 }, (_, i) => 'b2_' + i);
+  for (const id of ids) {
+    const g = admitStep(pool, auto, t2, 'pre_' + id, t2 + 60_000, { event: 'PreToolUse', tag: 'sessA', provider: 'claude', toolUseId: id });
+    assert.equal(g.action, 'start');
+    assert.equal(g.gate, true);
+  }
+  assert.equal(pool.calls, 11);
+  const b2Wait = admitStep(pool, auto, t2 + 200, 'batch2', t2 + 60_000, {
+    event: 'PostToolBatch', tag: 'sessA', provider: 'claude', toolIds: ids, batchSize: 10,
+  });
+  assert.equal(b2Wait.action, 'wait');
+  const b2Go = admitStep(pool, auto, b2Wait.slot, 'batch2', t2 + 60_000, {
+    event: 'PostToolBatch', tag: 'sessA', provider: 'claude', toolIds: ids, batchSize: 10,
+  });
+  assert.equal(b2Go.action, 'start');
+  assert.equal(pool.calls, 12);
+
+  pool.meter.windows[0].used = 95;
+  pool.meter.windows[0].highWater = 95;
+  const blocked = admitStep(pool, auto, b2Wait.slot + 100, 'pre_lim', b2Wait.slot + 60_000, {
+    event: 'PreToolUse', tag: 'sessA', provider: 'claude', toolUseId: 'tu_lim',
+  });
+  assert.equal(blocked.action, 'defer');
+  assert.match(response('claude', blocked, 'PreToolUse'), /"permissionDecision":"deny"/);
+  assert.equal(response('claude', blocked, 'PostToolBatch'), '');
+});
+
+test('P13: Codex and Gemini (and unrestarted Claude) coalesce parallel PreToolUse calls per session into 1 step', () => {
+  for (const key of ['codex', 'gemini']) {
+    const pool = traffic(key, 10_000);
+    pool.calls = 10;
+    const t1 = t0 + 20_000;
+    for (let i = 0; i < 5; i++) {
+      const d = admitStep(pool, auto, t1 + i * 40, 'c' + i, t1 + 60_000, { event: 'PreToolUse', tag: 'S1', provider: key });
+      assert.equal(d.action, 'start', key + ' call ' + i);
+    }
+    assert.equal(pool.calls, 11);
+    const other = admitStep(pool, auto, t1 + 200, 'other', t1 + 60_000, { event: 'PreToolUse', tag: 'S2', provider: key });
+    assert.equal(other.action, 'wait');
+  }
+});
+
+test('P13: migrateToStep scales saved per-call price by 1.5x and relearns true per-step cost from the meter', () => {
+  const rec = p12Pool(42, 'claude', 20);
+  const old5 = policy(rec.meter, P12_NOW, rec.calls, 0, null, auto).rates.find(r => r.label === '5h').cost;
+  assert.equal(old5, 0.025);
+  assert.equal(migrateToStep(rec), true);
+  assert.equal(migrateToStep(rec), false);
+  const migrated5 = policy(rec.meter, P12_NOW, rec.calls, 0, null, auto).rates.find(r => r.label === '5h').cost;
+  assert.ok(Math.abs(migrated5 - 0.025 * 1.5) < 1e-9);
+  assert.equal(rec.meter.windows[0].ticks.length, 1);
+  let m = rec.meter;
+  for (let i = 1; i <= 3; i++) {
+    m = snapshot('claude', P12_RAW(20 + i, 42), m, P12_NOW + i * five, rec.calls + i * 10);
+  }
+  const relearned = policy(m, P12_NOW + 3 * five, rec.calls + 30, 0, null, auto).rates.find(r => r.label === '5h');
+  assert.ok(Math.abs(relearned.cost - 0.1) < 1e-9);
 });

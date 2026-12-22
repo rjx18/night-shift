@@ -59,7 +59,20 @@ const lagKeys = ['gemini'];      // P09: providers whose spans charge a quiet ri
 const turnLagMs = 30 * 60_000 + settleMs; // P09: an agy turn's 30-minute wall deadline, then the billing settle
 const resetDrop = 10;             // P12: a weekly fall this large, read twice, is a claimed reset (with a target set)
 const settingKeys = ['target', 'reserve-5h', 'reserve-7d', 'min-delay', 'max-delay', 'weekly'];
+const burnMinMs = 14.5 * 60_000;  // P13: shortest 15-20 min lookback on the provider meter
+const burnTargetMs = 15 * 60_000; // P13: preferred 15-min lookback inside 15-20 min for crisp response
+const burnMaxMs = 35 * 60_000;    // P13: ignore pre-idle readings older than 35 min
+const catchupMs = 18 * 60_000;    // P13: smooth catch-up time constant (~30 min to rejoin even line on 5h)
+const burnSignalPts = 0.85;       // P13: expected points over 15m lookback (>=3.4%/h) so slow 7d windows avoid integer rounding noise
+const paceGain = 0.55;            // P13: smooth feedback gain per 5-min reading (stable even with 2 computers)
+const paceScaleMax = 20;          // P13: upper clamp on feedback scale (e.g. heavy second-computer load)
+const lastPointsGuard = 5;        // P13: in the last 5 points, never spend faster than the even pace
+const burstWindowMs = 2000;       // P13: coalesce parallel PreToolUse calls from one session into one step
+const defaultCallsPerStep = 1.5;  // P13: measured calls/step when migrating saved per-call prices
+const stepHistoryCap = 10;        // P13: keep >=15-20 min of meter samples even with extra probes
+const batchSessionTtlMs = 24 * 60 * 60_000; // P13: remember sessions that fire PostToolBatch
 let workerTag = '';
+let hookMeta = { event: '', toolUseId: '', toolIds: [], batchSize: 1 };
 let dir;
 
 async function codex(signal) {
@@ -443,6 +456,7 @@ function normalizeEstimate(est, points, calls, rawUsed, safeHeadroom = Infinity,
     };
     if (window) norm.carried = est.carried ?? (stale ? 'none' : 'legacy');
     if (est.bounded) norm.bounded = true;
+    if (est.perStep) norm.perStep = true;
     return norm;
   }
   const validPts = (points ?? []).filter(p => p.calls <= calls);
@@ -525,6 +539,7 @@ function windowSeed(prior, calls, rawUsed, startAt = null, codexIncAt = null) {
   return {
     v: 2, cost: take?.cost ?? 0, through: calls, count: 0, spent: 0, priorCount, priorSpent: priorCount * (take?.cost ?? 0),
     unbilled: 0, rawRef: rawUsed, drop: null, flats: [], migrated: false, carried: take?.from ?? 'none',
+    ...(prior?.estimate?.perStep && { perStep: true }),
   };
 }
 
@@ -547,7 +562,7 @@ function trend(previous, seed, now, calls, rawUsed, allIn = false, allowLate = t
   const points = valid.filter(p => p.at >= now - historyMs);
   if (!points.length && valid.length) points.push(valid.at(-1));
   const last = { at: now, calls, used: rawUsed };
-  const series = [...points.slice(-6), last];
+  const series = [...points.slice(-stepHistoryCap), last];
 
   const isNewProbe = seed.lastAt == null || now > seed.lastAt;
   let {
@@ -630,6 +645,7 @@ function trend(previous, seed, now, calls, rawUsed, allIn = false, allowLate = t
   if (migrated) estimate.migrated = true;
   if (carried !== undefined) estimate.carried = carried;
   if (seed.bounded) estimate.bounded = true;
+  if (seed.perStep) estimate.perStep = true;
   return { samples: series, estimate };
 }
 
@@ -909,6 +925,167 @@ export function recentCredit(ticks, paidStartAt = null) {
   return null;
 }
 
+// P13: usage really burned over the last 15 to 20 minutes from the provider's own meter readings
+// (so work on another computer sharing this account counts automatically).
+export function actualBurn(samples) {
+  if (!samples || samples.length < 2) return null;
+  const last = samples.at(-1);
+  let ref = null, best = Infinity;
+  for (let i = samples.length - 2; i >= 0; i--) {
+    const dt = last.at - samples[i].at;
+    if (dt < burnMinMs || dt > burnMaxMs) continue;
+    const diff = Math.abs(dt - burnTargetMs);
+    if (diff < best) { best = diff; ref = samples[i]; }
+  }
+  if (!ref) return null;
+  const dt = last.at - ref.at;
+  const used = Math.max(0, last.used - ref.used);
+  return { rate: used / dt, used, dt, calls: Math.max(0, last.calls - ref.calls), since: ref.at, at: last.at };
+}
+
+// P13: desired burn rate (points/ms) aiming for `top` (100 - reserve) at `end`.
+// Behind the even line: smoothly catch up within ~30 min (5h) or 10% of longer windows.
+// Ahead of the even line: slow down smoothly without stopping dead or swinging.
+// In the last 5 points: never spend faster than the even pace.
+export function paceTargetRate(win, now, estUsed, top, aim) {
+  const end = aim ?? win.reset;
+  const horizon = end - now;
+  if (!(horizon > 0)) return null;
+  const start = win.claimed ?? win.reset - win.duration * 60_000;
+  const span = Math.max(1, end - start);
+  const share = Math.min(1, Math.max(0, (now - start) / span));
+  const target = top * share;
+  const slack = target - estUsed;
+  const evenRate = top / span;
+  const left = Math.max(0, top - estUsed);
+  const baseRate = left / horizon;
+  const tau = Math.max(catchupMs, span * 0.06);
+  const T = Math.min(tau, horizon);
+  let desiredRate = baseRate;
+  if (slack > 0) {
+    // Blend gently across 0..1 pt so there is no step jump at slack = 1; cap at 2.5x evenRate for smoothness.
+    const weight = Math.min(1, slack);
+    const catchup = Math.min(evenRate * 2.5, (Math.min(top, target + evenRate * T) - estUsed) / T);
+    desiredRate = baseRate + weight * Math.max(0, catchup - baseRate);
+  } else if (slack < 0) {
+    // Smooth exponential slowdown when ahead; floored at 18% of baseRate so agents never stall dead.
+    const smooth = evenRate * Math.exp(slack / Math.max(1e-9, evenRate * tau));
+    desiredRate = Math.min(baseRate, Math.max(baseRate * 0.18, smooth));
+  }
+  const finalGuard = left <= lastPointsGuard;
+  if (finalGuard) desiredRate = Math.min(desiredRate, evenRate, baseRate);
+  return { target, slack, evenRate, baseRate, desiredRate, left, tau, finalGuard };
+}
+
+// P13: relearn the cost per step when switching from per-call to per-step counting.
+// Starts from the saved per-call price times the measured calls/step (default 1.5), as a bounded prior
+// so the provider meter quickly corrects it to the true cost per step.
+export function migrateToStep(record, ratio = defaultCallsPerStep) {
+  if (!record || record.counting === 'step') return false;
+  record.counting = 'step';
+  record.callsPerStep = record.callsPerStep ?? ratio;
+  const meter = record.meter;
+  if (!meter?.windows?.length) return true;
+  const included = counts(record)[0];
+  for (const w of meter.windows) {
+    if (w.estimate?.perStep) continue;
+    const norm = w.estimate || w.samples?.length
+      ? normalizeEstimate(w.estimate, w.samples, included, w.used, Infinity, true) : null;
+    const recent = recentCost(w.ticks, norm?.through ?? included, startClock(meter.key, record),
+      meter.key === 'codex' ? meter.incStartAt ?? null : null);
+    const oldCost = recent ? recent.cost : (norm?.cost ?? 0);
+    const stepCost = oldCost * ratio;
+    const totalPrev = (norm?.priorCount ?? 0) + (norm?.count ?? 0);
+    const priorCount = stepCost > 0 ? Math.min(priorCap, Math.max(4, totalPrev)) : 0;
+    w.estimate = {
+      v: 2,
+      cost: priorCount > 0 ? stepCost : 0,
+      through: included,
+      count: 0,
+      spent: 0,
+      priorCount,
+      priorSpent: priorCount * stepCost,
+      unbilled: 0,
+      rawRef: w.used,
+      drop: null,
+      flats: [],
+      lastAt: meter.at,
+      carried: 'step-migrated',
+      perStep: true,
+    };
+    // Reset tick span to the latest reading so old per-call spans never dilute new per-step spans.
+    w.ticks = [{ at: meter.at, calls: included, used: w.used }];
+  }
+  return true;
+}
+
+// P13: update each window's closed-loop pace controller on a fresh complete meter reading.
+// Compares usage really burned over the last 15-20 min on the provider meter against desiredRate
+// and adjusts the wait directly (avoiding double-counting when external usage also shifts `cost`).
+function paceUpdate(meter, prevMeter, calls, config, startAt = null, stepMode = false) {
+  const now = meter.at;
+  const goal = config?.tune?.target;
+  for (const w of meter.windows ?? []) {
+    const prior = prevMeter?.windows?.find(v => v.duration === w.duration && v.since === w.since);
+    const weekly = w.duration === 10080;
+    const aim = weekly && goal > now ? Math.min(goal, w.reset) : undefined;
+    const top = ceilingFor(w.duration, config);
+    const norm = w.estimate || w.samples?.length
+      ? normalizeEstimate(w.estimate, w.samples, calls, w.used, Math.max(0, margin(w, config) - (aim ? 0 : 1)), true)
+      : null;
+    const recent = recentCost(w.ticks, norm?.through ?? calls, startAt,
+      meter.key === 'codex' ? meter.incStartAt ?? null : null);
+    const cost = recent ? recent.cost : (norm?.cost ?? 0);
+    const unposted = Math.max(0, calls - (norm?.through ?? calls));
+    const pending = cost * unposted;
+    const burn = actualBurn(w.samples);
+    const extRate = burn ? Math.max(0, burn.rate - (burn.calls * cost) / burn.dt) : (prior?.ctrl?.extRate ?? 0);
+    const estUsed = (w.highWater ?? w.used) + pending;
+    const tr = paceTargetRate(w, now, estUsed, top, aim);
+    if (!tr || !(cost > 0)) continue;
+
+    // Require enough expected burn over the lookback (>=0.85 pts in 15m, i.e. >=3.4%/h) and either
+    // a real 15-20m meter burn sample or active step-mode pacing (keeping legacy raw fixtures untouched).
+    const lookbackMs = burn?.dt ?? burnTargetMs;
+    const fastEnough = tr.desiredRate * lookbackMs >= burnSignalPts || (stepMode && tr.evenRate * lookbackMs >= burnSignalPts);
+    if (!prior?.ctrl && (!fastEnough || (!burn && !stepMode))) continue;
+
+    const openGap = Math.ceil(cost / tr.desiredRate);
+    let gap = prior?.ctrl?.gap ?? openGap;
+    let lastUpdated = prior?.ctrl?.at ?? 0;
+    let actualRate = prior?.ctrl?.actualRate ?? null;
+    let burnUsed = prior?.ctrl?.burnUsed ?? null;
+    let burnMs = prior?.ctrl?.burnMs ?? null;
+
+    if (burn && now > lastUpdated && tr.desiredRate > 0) {
+      actualRate = burn.rate;
+      burnUsed = burn.used;
+      burnMs = burn.dt;
+      const err = (actualRate - tr.desiredRate) / tr.desiredRate;
+      const stepFactor = Math.min(1.5, Math.max(0.25, (lastUpdated ? now - lastUpdated : refreshMs) / refreshMs));
+      const ref = Math.max(gap, openGap, 2000);
+      const rawDelta = paceGain * err * ref * stepFactor;
+      const delta = Math.max(-0.35 * ref, Math.min(0.40 * ref, rawDelta));
+      gap = Math.max(0, Math.min(openGap * paceScaleMax, Math.round(gap + delta)));
+      lastUpdated = now;
+    } else if (!burn) {
+      // Before 15 min of meter history exist, track openGap directly so early drift is corrected immediately.
+      gap = openGap;
+    }
+
+    w.ctrl = {
+      gap,
+      desiredRate: tr.desiredRate,
+      actualRate,
+      burnUsed,
+      burnMs,
+      extRate,
+      at: lastUpdated || now,
+      ...(Number.isFinite(prior?.ctrl?.lastGap) && { lastGap: prior.ctrl.lastGap }),
+    };
+  }
+}
+
 // Uncapped spacing = average charge per admitted start / sustainable charge per ms.
 // A known reserve is a hold until reset, not a finite rate with a tiny refill.
 function spacing(label, points, estimate, calls, remaining, horizon, until, now, win = null, given = null, startAt = null,
@@ -927,17 +1104,59 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
   const available = Math.max(0, remaining - pending);
   const hold = available <= 0 || cost > available;
   let gap = hold ? until - now : cost ? Math.ceil(cost * horizon / available) : defaultGapMs;
-  // Pace: this window's linear share of its reserve by now, against its high-water mark and pending spend.
+  // Pace: this window's linear share of its reserve by now, against its high-water mark and pending spend
+  // (plus estimated external spend since the last reading when closed-loop pacing is active).
   let pace = null;
   let warm = false;
+  let ctrl = null;
   if (win) {
-    const start = win.claimed ?? win.reset - win.duration * 60000;
-    const share = Math.min(1, Math.max(0, (now - start) / ((aim ?? win.reset) - start)));
-    const target = (top ?? ceilings[win.duration]) * share;
-    pace = { target, slack: target - (win.highWater ?? win.used) - pending };
-    // Too few ticks to price a start, yet clearly behind pace: a bounded shared warm-up. At the pooled price
-    // one settle period spends at most half the slack, and never faster than the anti-burst floor.
-    if (!hold && !recent && cost > 0 && pace.slack >= 1) {
+    const extSince = win.ctrl?.extRate ? Math.min(5, win.ctrl.extRate * Math.max(0, now - (norm.lastAt ?? now))) : 0;
+    const estUsed = (win.highWater ?? win.used) + pending + extSince;
+    const tr = paceTargetRate(win, now, estUsed, top ?? ceilings[win.duration], aim);
+    if (tr) {
+      pace = { target: tr.target, slack: tr.slack, estUsed, desiredRate: tr.desiredRate,
+        baseRate: tr.baseRate, evenRate: tr.evenRate, finalGuard: tr.finalGuard };
+    } else {
+      const start = win.claimed ?? win.reset - win.duration * 60000;
+      const share = Math.min(1, Math.max(0, (now - start) / ((aim ?? win.reset) - start)));
+      const target = (top ?? ceilings[win.duration]) * share;
+      pace = { target, slack: target - (win.highWater ?? win.used) - pending, estUsed };
+    }
+    if (!hold && cost > 0 && win.ctrl && tr && tr.desiredRate > 0) {
+      const openGap = cost / tr.desiredRate;
+      const ctrlGap = Number.isFinite(win.ctrl.gap) ? win.ctrl.gap : openGap;
+      const refRate = win.ctrl.desiredRate > 0 ? win.ctrl.desiredRate : tr.desiredRate;
+      // Between 5-min probes, adjust smoothly if live estimated usage shifted desiredRate.
+      const rateRatio = Math.max(0.5, Math.min(2.0, refRate / tr.desiredRate));
+      let targetGap = ctrlGap > 0
+        ? Math.max(0, Math.round(ctrlGap * rateRatio))
+        : (rateRatio > 1.05 ? Math.round(openGap * (rateRatio - 1)) : 0);
+      // P13 E: in the last 5 points, never shorten below a smooth floor that respects even pace.
+      if (tr.finalGuard && tr.slack < 0) {
+        targetGap = Math.max(targetGap, Math.round(openGap * 0.5));
+      }
+      if (Number.isFinite(win.ctrl.lastGap)) {
+        // P13 B: move the wait smoothly a little at each step, never jumping abruptly.
+        const maxDelta = Math.max(350, Math.round(0.12 * Math.max(win.ctrl.lastGap, targetGap)));
+        const delta = Math.max(-maxDelta, Math.min(maxDelta, targetGap - win.ctrl.lastGap));
+        gap = Math.max(0, Math.round(win.ctrl.lastGap + delta));
+      } else {
+        gap = targetGap;
+      }
+      ctrl = {
+        gap: ctrlGap,
+        desiredRate: tr.desiredRate,
+        actualRate: win.ctrl.actualRate,
+        burnUsed: win.ctrl.burnUsed,
+        burnMs: win.ctrl.burnMs,
+        extRate: win.ctrl.extRate ?? 0,
+        openGap: Math.ceil(openGap),
+        targetGap,
+        finalGuard: tr.finalGuard,
+      };
+    } else if (!hold && !recent && cost > 0 && pace.slack >= 1) {
+      // Too few ticks to price a start, yet clearly behind pace: a bounded shared warm-up. At the pooled price
+      // one settle period spends at most half the slack, and never faster than the anti-burst floor.
       const bound = Math.max(defaultGapMs, Math.ceil(settleMs * cost / (pace.slack / 2)));
       if (bound < gap) {
         gap = bound;
@@ -945,12 +1164,12 @@ function spacing(label, points, estimate, calls, remaining, horizon, until, now,
       }
     }
   }
-  // A changed setting changes the basis, so it never keeps a wait priced under the old one.
+  // A changed setting or updated closed-loop wait changes the basis so obsolete debt never stalls an adjustment.
   const basis = (norm.migrated ? 'migrated' : recent ? 'span:' + +recent.rise.toFixed(2) + '/' + recent.starts
-    : totalCount + ':' + totalSpent.toFixed(6)) + tag;
+    : totalCount + ':' + totalSpent.toFixed(6)) + tag + (ctrl ? ' ctrl:' + Math.round(ctrl.gap / 250) + ':' + Math.round(gap / 250) : '');
   return {
     label, gap, cost, count, spent, totalCount, totalSpent,
-    unposted, pending, available, hold, until, basis, migrated: !!norm.migrated, recent, pace, warm, capped: false,
+    unposted, pending, available, hold, until, basis, migrated: !!norm.migrated, recent, pace, warm, ctrl, capped: false,
     since: win?.since, carried: norm.carried,
   };
 }
@@ -1027,7 +1246,7 @@ function reliableFrom(meter, included, config) {
   const p = policy(meter, meter.at, included, 0, null, config);
   if (!p.complete || p.bridge || p.rates.some(r => r.hold) || !p.rates.some(r => r.cost > 0)) return null;
   return { at: meter.at, calls: included, rates: p.rates.map(r => ({
-    label: r.label, gap: r.gap, cost: r.cost, capped: r.capped, available: r.available, since: r.since })) };
+    label: r.label, gap: Math.max(r.gap, r.ctrl?.openGap ?? 0), cost: r.cost, capped: r.capped, available: r.available, since: r.since })) };
 }
 
 const counts = r => [(r.calls ?? 0) - (r.paidCalls ?? 0), r.paidCalls ?? 0];
@@ -1189,11 +1408,117 @@ export function admit(record, config, now, token, stop = now + hookBudgetMs) {
   record.due = rates.map(r => ({
     label: r.label, until: r.until, since: r.since, v: 2, basis: r.basis, slot: now + gapFor(r, config),
   }));
+  // P13 B: remember the smoothed gap used on this step so the next step glides from it.
+  if (record.meter?.windows) {
+    for (const r of rates) {
+      if (!r.ctrl) continue;
+      const w = record.meter.windows.find(v => labels[v.duration] === r.label && v.since === r.since);
+      if (w?.ctrl) w.ctrl.lastGap = r.gap;
+    }
+  }
   record.calls = (record.calls ?? 0) + 1;
   record.starts = [...(record.starts ?? []), [now, workerTag]].slice(-startsCap);
   if (bridge) record.paidCalls = (record.paidCalls ?? 0) + 1;
   delete record.defer;
   return { action: 'start', ...plan };
+}
+
+// P13 A: group a session's parallel tool calls into one step.
+// - Claude PostToolBatch: fires once per batch before the next model request; counts 1 step and waits smoothly,
+//   never blocking/denying (refusals stay in PreToolUse). Deduplicates batch 1 against tool_use_ids already counted.
+// - Claude PreToolUse (for sessions known to fire PostToolBatch): gate-only check for real limits/holds; zero wait.
+// - PreToolUse without PostToolBatch (already-running Claude, Codex, Gemini): coalesces parallel calls from the same
+//   session within burstWindowMs (or while the burst's leader is waiting) into one shared step and one shared wait.
+function pruneMap(obj, keep) {
+  if (!obj) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) if (keep(v)) out[k] = v;
+  return out;
+}
+
+function recordBatchSize(record, n) {
+  if (!(n >= 1)) return;
+  const prev = record.callsPerStep;
+  record.callsPerStep = Number.isFinite(prev) ? +(prev * 0.85 + n * 0.15).toFixed(3) : n;
+}
+
+export function admitStep(record, config, now, token, stop = now + hookBudgetMs, meta = {}) {
+  if (!config.id) return { action: 'off' };
+  const event = meta.event ?? '';
+  const tag = meta.tag ?? workerTag;
+  const provider = meta.provider ?? record.meter?.key ?? '';
+  const toolUseId = meta.toolUseId ?? '';
+  const toolIds = Array.isArray(meta.toolIds) ? meta.toolIds : [];
+  const batchSize = Math.max(1, Number(meta.batchSize) || toolIds.length || 1);
+
+  if (record.batchSessions) record.batchSessions = pruneMap(record.batchSessions, at => now - at <= batchSessionTtlMs);
+  if (record.preCounted) record.preCounted = pruneMap(record.preCounted, at => now - at <= 15 * 60_000);
+  if (record.bursts) {
+    record.bursts = pruneMap(record.bursts, b => (b.started ? now - b.startedAt <= burstWindowMs : b.expires > now));
+  }
+
+  // Claude native PostToolBatch: count and wait once per batch, never block.
+  if (event === 'PostToolBatch') {
+    migrateToStep(record);
+    if (tag) (record.batchSessions ??= {})[tag] = now;
+    recordBatchSize(record, batchSize);
+    if (toolIds.length && record.preCounted && toolIds.some(id => id in record.preCounted)) {
+      for (const id of toolIds) delete record.preCounted[id];
+      return { action: 'start', grouped: true, reason: 'batch already counted in PreToolUse' };
+    }
+    return admit(record, config, now, token, stop);
+  }
+
+  // Claude PreToolUse when this session has already fired PostToolBatch: real-limit gate only.
+  if (provider === 'claude' && tag && record.batchSessions?.[tag]) {
+    const plan = reserve(record, config, now, 0);
+    record.id = config.id;
+    record.lastHook = now;
+    if (plan.blocked) {
+      record.defer = { at: now, slot: plan.slot, reason: plan.reason };
+      return { action: 'defer', ...plan };
+    }
+    return { action: 'start', gate: true, ...plan, reason: 'PostToolBatch paces this session' };
+  }
+
+  // PreToolUse with a known session tag (running Claude without PostToolBatch, Codex, Gemini):
+  // coalesce simultaneous parallel calls from one session into one step and one wait.
+  if (tag) {
+    migrateToStep(record);
+    const activeBurst = record.bursts?.[tag];
+    if (activeBurst && activeBurst.token !== token) {
+      const plan = reserve(record, config, now, 0);
+      if (plan.blocked) return { action: 'defer', ...plan };
+      if (activeBurst.started && now - activeBurst.startedAt <= burstWindowMs) {
+        activeBurst.size = (activeBurst.size ?? 1) + 1;
+        recordBatchSize(record, activeBurst.size);
+        if (toolUseId) (record.preCounted ??= {})[toolUseId] = now;
+        return { action: 'start', grouped: true, ...plan, reason: 'grouped in active step' };
+      }
+      if (!activeBurst.started && activeBurst.expires > now) {
+        if (activeBurst.slot > stop || now >= stop) return { action: 'defer', ...plan, slot: activeBurst.slot };
+        if (activeBurst.slot > now) {
+          return { action: 'wait', grouped: true, ...plan, slot: activeBurst.slot };
+        }
+      }
+    }
+    const result = admit(record, config, now, token, stop);
+    if (result.action === 'wait') {
+      (record.bursts ??= {})[tag] = {
+        token, slot: result.slot, started: false, size: 1,
+        expires: Math.min(stop + 1, result.slot + 2000, now + leaseMs),
+      };
+    } else if (result.action === 'start') {
+      (record.bursts ??= {})[tag] = { token, slot: now, started: true, startedAt: now, size: 1 };
+      recordBatchSize(record, 1);
+      if (toolUseId) (record.preCounted ??= {})[toolUseId] = now;
+    } else if (record.bursts?.[tag]?.token === token) {
+      delete record.bursts[tag];
+    }
+    return result;
+  }
+
+  return admit(record, config, now, token, stop);
 }
 
 // Probe leases deduplicate reports and hooks in every linked checkout. An
@@ -1230,6 +1555,7 @@ export function settle(key, record, token, now, raw, error, config) {
   }
   if (next) next.bootstrap = bootstrapWindows(raw, record.meter, next, now);
   if (next && (next.bootstrap || next.windows.length === 2) && next.windows.every(w => usable(w, now))) {
+    if (!next.bootstrap) paceUpdate(next, record.meter, lease.counts[0], config, startClock(key, record), record.counting === 'step');
     record.meter = next;
     record.nextRead = now + refreshMs;
     delete record.failures;
@@ -1365,7 +1691,9 @@ async function check(key, config) {
       if (record.probe?.expires > now) {
         return { action: 'wait', slot: now + 500, nextRead: record.nextRead };
       }
-      const result = admit(record, localPolicy(key, live), now, token, stop);
+      const result = admitStep(record, localPolicy(key, live), now, token, stop, {
+        ...hookMeta, tag: workerTag, provider: key,
+      });
       record.hookSeconds = hostSeconds;
       save(key, record);
       return { ...result, nextRead: record.nextRead };
@@ -1385,7 +1713,7 @@ export function schedule(record, config, now) {
 }
 
 const rateName = r => r.label + (r.hold ? ' reserve' : r.aim && r.cost ? ' target' : r.capped ? ' unconfirmed starts'
-  : r.warm ? ' warm-up' : r.cost ? ' average' : ' unpriced default');
+  : r.ctrl ? ' pace' : r.warm ? ' warm-up' : r.cost ? ' average' : ' unpriced default');
 
 function describeSettings(key, config) {
   const t = config.tune ?? {};
@@ -1397,11 +1725,18 @@ function describeSettings(key, config) {
     ' · weekly ' + (warn ? 'warn-only' : 'enforced') + (t.target === undefined ? '' : ' (the target replaces this)');
 }
 
-// P12: the delay in force now and what sets it.
+// P12 / P13: the delay in force now and what sets it.
 function describeDelay(p, next, config) {
   if (next.blocked) return 'Delay now: on hold (' + next.reason + ')';
   if (!p.rates.length) return 'Delay now: none (no window to pace)';
   const top = p.rates.reduce((a, b) => b.gap > a.gap ? b : a);
+  if (next.gap === 0) {
+    const behind = p.rates.filter(r => !r.hold && r.pace?.slack >= 1).sort((a, b) => b.pace.slack - a.pace.slack)[0];
+    if (behind) {
+      return 'Delay now: no wait, still ' + behind.pace.slack.toFixed(1) + ' points behind: needs more agents working';
+    }
+    return 'Delay now: 0.000s (no wait), set by the ' + rateName(top);
+  }
   const cap = config.tune?.['max-delay'];
   const by = next.fallback && next.fallback.gap > Math.max(...p.rates.map(r => gapFor(r, config)))
     ? 'the last full reading (fallback)'
@@ -1493,13 +1828,13 @@ function report(key, record, config, minutes) {
         r.hold ? 'HOLD through reset/budget boundary' : r.capped ? 'awaiting a reading after ' + r.unposted +
         ' unconfirmed starts, gap ' + seconds(r.gap) : (r.warm ? 'warm-up gap ' : 'uncapped gap ') + seconds(r.gap)));
     const w = windows.find(v => labels[v.duration] === r.label);
-    if (r.pace && w && r.cost && !r.hold && gap > 0) {
+    if (r.pace && w && r.cost && !r.hold) {
       const horizon = r.until - now;
       const high = w.highWater ?? w.used;
-      let planned = high + r.pending + r.cost * horizon / gap;
       const observed = high + r.pending + r.cost * hourly * horizon / 3_600_000;
+      let planned = gap > 0 ? high + r.pending + r.cost * horizon / gap : observed;
       const percent = used => Math.min(100, used).toFixed(1);
-      if (r.aim && r !== monitored) {
+      if (r.aim && r !== monitored && gap > 0) {
         // After the target only the short window paces, at its own sustainable delay.
         const toAim = r.aim - now;
         const atAim = high + r.pending + r.cost * toAim / gap;
@@ -1514,9 +1849,17 @@ function report(key, record, config, minutes) {
       if (r === monitored && (planned >= ceilingFor(w.duration, config) || observed >= ceilingFor(w.duration, config))) {
         console.log('    WARNING: projected to reach the weekly reserve before reset (monitor-only).');
       }
+      const burnNote = r.ctrl?.actualRate != null
+        ? '; recent burn ' + (r.ctrl.actualRate * 3_600_000).toFixed(1) + '%/h vs ' +
+          (r.ctrl.desiredRate * 3_600_000).toFixed(1) + '%/h needed'
+        : '';
+      const shortNote = r.gap === 0 && r.pace.slack >= 1
+        ? '; no wait, still ' + r.pace.slack.toFixed(1) + ' points behind: needs more agents working'
+        : '';
       console.log('    pace: ' + r.pace.target.toFixed(1) + '% by now, high ' + high.toFixed(1) + '% (' +
-        (r.pace.slack >= 0 ? 'behind by ' : 'ahead by ') + Math.abs(r.pace.slack).toFixed(1) + ' points); at reset ' +
-        percent(planned) + '% at the planned gap, ' + percent(observed) +
+        (r.pace.slack >= 0 ? 'behind by ' : 'ahead by ') + Math.abs(r.pace.slack).toFixed(1) + ' points)' +
+        burnNote + shortNote + '; at reset ' +
+        (gap > 0 ? percent(planned) + '% at the planned gap, ' : '') + percent(observed) +
         '% at the observed ' + Math.round(hourly) + ' starts/h');
     }
   }
@@ -1764,7 +2107,10 @@ export function control(event, options = {}) {
 }
 
 
-export function response(key, decision) {
+export function response(key, decision, eventName = hookMeta.event) {
+  // P13 A: PostToolBatch must NEVER block or deny (blocking there ends the agent's turn).
+  // Real-limit refusals happen in PreToolUse.
+  if (eventName === 'PostToolBatch') return '';
   if (decision?.action !== 'defer') return key === 'gemini' ? '{}' : '';
   const reason = 'PACING DEFER ' + key + ': ' + decision.reason + '. Not before ' +
     stamp(decision.slot) + ' (' + new Date(decision.slot).toISOString() + '). ' +
@@ -1803,6 +2149,12 @@ export function isControl(input = process.stdin) {
       try {
         const event = JSON.parse(text);
         workerTag = tagOf(event);
+        hookMeta = {
+          event: event?.hook_event_name ?? event?.hookEventName ?? '',
+          toolUseId: event?.tool_use_id ?? '',
+          toolIds: Array.isArray(event?.tool_calls) ? event.tool_calls.map(c => c?.tool_use_id).filter(Boolean) : [],
+          batchSize: Array.isArray(event?.tool_calls) ? event.tool_calls.length : 1,
+        };
         finish(control(event));
       }
       catch { /* a chunk can end on a nested object */ }
